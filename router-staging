@@ -1,0 +1,856 @@
+#!/usr/bin/python3 -I
+
+import argparse
+import contextlib
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import errno
+import fcntl
+import grp
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import uuid
+
+
+VERSION = "0.2.0"
+SSR_VERSION = "7.0.7"
+CONFIG = Path("/etc/128technology/local.init")
+IMAGE = CONFIG.parent / "version-info/SSR-IMG-release"
+MIST_APPLIED = Path("/var/lib/128T-mist-agent/config-applied")
+STATE = Path("/var/lib/router-staging")
+DMI = Path("/sys/class/dmi/id")
+PCI = Path("/sys/bus/pci/devices")
+MEMINFO = Path("/proc/meminfo")
+TABLE_KEYS = {
+    "accessPolicyTableSize",
+    "actionPoolSize",
+    "fibTableSize",
+    "flowTableSize",
+    "sessionCacheSize",
+    "sourceLookupTableSize",
+}
+DMI_KEYS = ("sys_vendor", "product_name", "board_name")
+PCI_KEYS = ("vendor", "device", "subsystem_vendor", "subsystem_device")
+# Stop Salt first so it cannot restart SSR while SSR is being stopped.
+SERVICES = ("salt-minion.service", "128T.service")
+STOPPABLE_STATES = {"active", "activating", "deactivating", "reloading"}
+STOP_TIMEOUT = 300
+RUN_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
+PRINTABLE = r"[ -~]{1,160}"
+RELEASE = r"[0-9A-Za-z._+-]{1,200}"
+MAX_INT = 2**31 - 1
+MAX_BYTES = 4 * 1024 * 1024
+# Each mode's progress-step count and the label printed with its run ID.
+MODES = {
+    "inventory": (1, "Run ID"),
+    "create-profile": (2, "Run ID"),
+    "dry-run": (4, "DRY_RUN_ID"),
+    "apply": (5, "APPLY_RUN_ID"),
+    "rollback": (5, "Run ID"),
+}
+
+
+class StagingError(Exception):
+    pass
+
+
+FAILURES = (StagingError, OSError, UnicodeError, KeyboardInterrupt)
+
+
+class Quiet:
+    """Audit sink for recovery paths that must not depend on a working audit log."""
+
+    def record(self, event, **fields):
+        pass
+
+    info = record
+
+
+QUIET = Quiet()
+
+
+def require(condition, message):
+    if not condition:
+        raise StagingError(message)
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def encode(value):
+    return (json.dumps(value, indent=2, allow_nan=False) + "\n").encode()
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "JSON contains a duplicate field")
+        result[key] = value
+    return result
+
+
+def strict_json(data, label):
+    try:
+        result = json.loads(data, object_pairs_hook=unique_fields)
+        json.dumps(result, allow_nan=False)
+    except (ValueError, RecursionError, StagingError) as error:
+        raise StagingError("{}: invalid or ambiguous JSON".format(label)) from error
+    require(isinstance(result, dict), "{}: expected a JSON object".format(label))
+    return result
+
+
+def object_fields(value, keys, label):
+    require(isinstance(value, dict) and value.keys() == set(keys),
+            "{}: missing or unsupported fields".format(label))
+
+
+def integer(value, low, high):
+    return type(value) is int and low <= value <= high
+
+
+def identifier(value, pattern):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def valid_release(value):
+    return value is None or identifier(value, RELEASE)
+
+
+def valid_dmi(dmi):
+    return all((key == "board_name" and value is None) or identifier(value, PRINTABLE)
+               for key, value in dmi.items())
+
+
+def read_bounded(stream):
+    data = stream.read(MAX_BYTES + 1)
+    require(len(data) <= MAX_BYTES, "input exceeds the file size limit")
+    return data
+
+
+def load_profile(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), "profile must be a regular file")
+        raw = read_bounded(stream)
+    profile = strict_json(raw, "profile")
+    validate_profile(profile)
+    return profile, sha256(raw)
+
+
+def validate_profile(profile):
+    object_fields(profile, ("schema", "rpm_build", "image_release", "hardware", "overrides"),
+                  "profile")
+    require(type(profile["schema"]) is int and profile["schema"] == 1,
+            "profile: expected schema 1")
+    require(identifier(profile["rpm_build"], r"7\.0\.7-[0-9A-Za-z._+-]{1,160}"),
+            "profile: expected exact 7.0.7 RPM version-release.arch")
+    require(valid_release(profile["image_release"]),
+            "profile: invalid image release (null means package-based install)")
+    hw = profile["hardware"]
+    object_fields(hw, ("dmi", "pci_network", "memory_mib"), "hardware")
+    object_fields(hw["dmi"], DMI_KEYS, "DMI")
+    require(valid_dmi(hw["dmi"]), "profile: invalid DMI identifier")
+    network = hw["pci_network"]
+    require(isinstance(network, dict) and network, "profile: missing PCI network inventory")
+    for address, device in network.items():
+        require(identifier(address, r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]"),
+                "profile: invalid PCI address")
+        object_fields(device, PCI_KEYS, "PCI device")
+        require(all(identifier(value, r"0x[0-9a-f]{4}") for value in device.values()),
+                "profile: invalid PCI device ID")
+    memory = hw["memory_mib"]
+    object_fields(memory, ("min", "max"), "memory_mib")
+    require(integer(memory["min"], 1, MAX_INT) and integer(memory["max"], memory["min"], MAX_INT),
+            "profile: invalid visible-memory range")
+
+    overrides = profile["overrides"]
+    require(isinstance(overrides, dict)
+            and overrides.keys() <= {"init", "sysLimitsOverride"},
+            "profile: unsupported override section")
+    for section, values in overrides.items():
+        keys = {"juteMaxBufferSize"} if section == "init" else TABLE_KEYS
+        minimum = 1_000_000 if section == "init" else 0
+        require(isinstance(values, dict) and values and values.keys() <= keys,
+                "profile: unsupported or empty override")
+        require(all(integer(value, minimum, MAX_INT) for value in values.values()),
+                "profile: override value must be an integer in the supported range")
+
+
+def text(path):
+    with path.open("rb") as stream:
+        return read_bounded(stream).decode("utf-8").strip()
+
+
+def present(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def probe(report, binary, *args, timeout=15):
+    env = {"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C", "SYSTEMD_COLORS": "0"}
+    try:
+        result = subprocess.run(
+            (binary,) + args, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        report.record("command_timeout", argv=[binary] + list(args), seconds=timeout)
+        raise StagingError("{} timed out".format(binary)) from error
+    report.record("command", argv=[binary] + list(args), exit_code=result.returncode)
+    # Log normalized package and service data below, not arbitrary command output.
+    require(result.returncode == 0 and not result.stderr,
+            "{} did not return a clean result (exit {})".format(binary, result.returncode))
+    return result.stdout.decode("utf-8").strip()
+
+
+def dmi_field(key):
+    try:
+        return text(DMI / key) or None
+    except FileNotFoundError:
+        # Virtual machines commonly omit the board name; the other fields are required.
+        if key != "board_name":
+            raise
+        return None
+
+
+def inventory(report):
+    rpm = probe(report, "/usr/bin/rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}.%{ARCH}\\n", "128T")
+    require(identifier(rpm, r"[0-9A-Za-z._+-]{1,180}"),
+            "expected one installed SSR RPM build")
+    release = text(IMAGE) if present(IMAGE) else None
+    require(valid_release(release), "image release marker is empty or invalid")
+    try:
+        unit = uuid.UUID(text(DMI / "product_uuid"))
+    except ValueError as error:
+        raise StagingError("hardware UUID is invalid") from error
+    require(unit.int not in (0, (1 << 128) - 1), "hardware UUID is a placeholder")
+    dmi = {key: dmi_field(key) for key in DMI_KEYS}
+    require(valid_dmi(dmi), "invalid hardware DMI identifiers")
+    if dmi["board_name"] is None:
+        report.info("dmi_unavailable", field="board_name",
+                    result="firmware did not report a board name; inventory records null")
+    network = {
+        device.name: {key: text(device / key) for key in PCI_KEYS}
+        for device in sorted(PCI.iterdir()) if text(device / "class").startswith("0x02")
+    }
+    require(network, "no PCI network controllers detected")
+    mem = re.search(r"^MemTotal:[ \t]+([0-9]+) kB$", text(MEMINFO), re.MULTILINE)
+    require(mem is not None, "unable to read visible system memory")
+    result = {
+        "rpm_build": rpm, "image_release": release,
+        "unit_fingerprint": sha256(unit.bytes),
+        "dmi": dmi, "pci_network": network, "memory_mib": int(mem[1]) // 1024,
+    }
+    report.info("inventory", **result)
+    return result
+
+
+def match_profile(profile, facts):
+    require(facts["rpm_build"].split("-", 1)[0] == SSR_VERSION,
+            "only SSR 7.0.7 is supported")
+    for key in ("rpm_build", "image_release"):
+        require(profile[key] == facts[key], "installed {} does not match approved profile".format(key))
+    hw = profile["hardware"]
+    for key in ("dmi", "pci_network"):
+        require(hw[key] == facts[key], "{} does not match approved hardware".format(key))
+    require(hw["memory_mib"]["min"] <= facts["memory_mib"] <= hw["memory_mib"]["max"],
+            "visible memory is outside the approved hardware range")
+
+
+def service_states(report):
+    states = {}
+    for unit in SERVICES:
+        output = probe(report, "/usr/bin/systemctl", "show", "--property=LoadState",
+                       "--property=ActiveState", "--", unit)
+        fields = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        require(fields.get("LoadState") == "loaded", "{} is not installed".format(unit))
+        state = fields.get("ActiveState")
+        require(state != "failed",
+                "{} is in a failed state; inspect 'journalctl -u {}' before staging"
+                .format(unit, unit))
+        require(state == "inactive" or state in STOPPABLE_STATES,
+                "{} reported an unexpected state: {}".format(unit, state))
+        states[unit] = state
+        report.info("service_state", unit=unit, state=state)
+    return states
+
+
+def running_services(report):
+    return [unit for unit, state in service_states(report).items() if state != "inactive"]
+
+
+def stop_services(report, units):
+    if not units:
+        report.info("service_stop", result="SSR and Salt already stopped")
+        return
+    for unit in units:
+        report.info("service_stop", unit=unit, result="stopping", timeout_seconds=STOP_TIMEOUT)
+        probe(report, "/usr/bin/systemctl", "stop", "--", unit, timeout=STOP_TIMEOUT)
+    still_running = running_services(report)
+    require(not still_running,
+            "services still running after stop: {}".format(", ".join(still_running)))
+    report.info("service_stop", stopped=units,
+                result="stopped; they start again at reboot or by the supported start procedure")
+
+
+def check_staging_state(report, allow_running=False):
+    require(not present(MIST_APPLIED), "Mist configuration has already been applied")
+    config = strict_json(take_snapshot(CONFIG).data, CONFIG.name)
+    require(isinstance(config.get("init", {}), dict), CONFIG.name + ": invalid init section")
+    running = running_services(report)
+    require(allow_running or not running,
+            "services must be stopped before changing local.init: {}".format(", ".join(running)))
+    return running
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    data: bytes
+    uid: int
+    gid: int
+    mode: int
+    attrs: dict
+
+    def fingerprint(self, data=None):
+        return {
+            "sha256": sha256(self.data if data is None else data),
+            "uid": self.uid, "gid": self.gid, "mode": self.mode,
+            "xattrs": {name: sha256(value) for name, value in self.attrs.items()},
+        }
+
+
+def check_init_acl(path, acl):
+    # Linux POSIX access ACL xattrs use a version header and fixed-size entries.
+    require(len(acl) >= 4 and acl[:4] == b"\x02\x00\x00\x00" and (len(acl) - 4) % 8 == 0,
+            "{}: invalid POSIX access ACL".format(path))
+    entries = list(struct.iter_unpack("<HHI", acl[4:]))
+    masks = [permissions for tag, permissions, _ in entries if tag == 0x10]
+    require(len(masks) == 1, "{}: invalid POSIX access ACL mask".format(path))
+    try:
+        approved_groups = {0, grp.getgrnam("128t-admin").gr_gid}
+    except KeyError:
+        approved_groups = {0}
+    for tag, permissions, identity in entries:
+        if tag not in (0x02, 0x08) or not (permissions & masks[0] & 0x02):
+            continue
+        if tag == 0x08 and identity in approved_groups:
+            continue
+        principal = "UID" if tag == 0x02 else "GID"
+        raise StagingError("{}: access ACL grants write to unapproved {} {}"
+                           .format(path, principal, identity))
+
+
+def take_snapshot(path, *, init_replacement=False):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise StagingError("{}: symbolic link or symlink loop; expected a regular file"
+                               .format(path)) from error
+        raise
+    try:
+        info = os.fstat(fd)
+        problems = []
+        if not stat.S_ISREG(info.st_mode):
+            problems.append("expected a regular file (type/mode: {})"
+                            .format(stat.filemode(info.st_mode)))
+        if info.st_nlink != 1:
+            problems.append("expected exactly one hard link (found {})".format(info.st_nlink))
+        if info.st_uid != 0:
+            problems.append("expected root ownership (UID 0, found UID {})".format(info.st_uid))
+        writable_by = []
+        root_group_init = info.st_gid == 0 and (path == CONFIG or init_replacement)
+        if info.st_mode & stat.S_IWGRP and not root_group_init:
+            writable_by.append("group (GID {})".format(info.st_gid))
+        if info.st_mode & stat.S_IWOTH:
+            writable_by.append("others")
+        if writable_by:
+            problems.append("mode {:04o} allows writes by {}; only SSR init files may allow root-group writes"
+                            .format(stat.S_IMODE(info.st_mode), " and ".join(writable_by)))
+        if problems:
+            raise StagingError("{}: {}".format(path, "; ".join(problems)))
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = read_bounded(stream)
+        attrs = {name: os.getxattr(fd, name) for name in os.listxattr(fd)}
+        if root_group_init and info.st_mode & stat.S_IWGRP and "system.posix_acl_access" in attrs:
+            check_init_acl(path, attrs["system.posix_acl_access"])
+        end = path.lstat()
+        require((info.st_ino, info.st_dev, info.st_ctime_ns)
+                == (end.st_ino, end.st_dev, end.st_ctime_ns),
+                "file changed while reading: " + path.name)
+    finally:
+        os.close(fd)
+    return Snapshot(data, info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), attrs)
+
+
+def plan_edit(source, overrides):
+    content = strict_json(source, "local.init")
+    changes = []
+    for section in sorted(overrides):
+        current = content.setdefault(section, {})
+        require(isinstance(current, dict), "local.init: invalid override section")
+        for key, value in sorted(overrides[section].items()):
+            previous = current.get(key)
+            if type(previous) is int and value == previous:
+                continue
+            changes.append({
+                "setting": section + "." + key,
+                "before": previous if type(previous) is int else (
+                    "<redacted invalid value>" if key in current else "<unset>"),
+                "after": value,
+            })
+            current[key] = value
+    updated = encode(content) if changes else source
+    require(len(updated) <= MAX_BYTES, "planned configuration exceeds the file size limit")
+    return updated, changes
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def verify_directory(path, private=False):
+    info = path.lstat()
+    forbidden = 0o077 if private else 0o022
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+            and not info.st_mode & forbidden, "unsafe directory: " + str(path))
+
+
+def safe_config_directory():
+    for directory in reversed(CONFIG.parents):
+        verify_directory(directory)
+    require(not os.statvfs(CONFIG.parent).f_flag & os.ST_RDONLY,
+            "configuration filesystem is read-only")
+
+
+def atomic_write(path, data, original=None, *, overwrite=True):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".router-staging-",
+                                     delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            if original is not None:
+                fd = stream.fileno()
+                os.fchown(fd, original.uid, original.gid)
+                os.fchmod(fd, original.mode)
+                existing = set(os.listxattr(fd))
+                for name in existing - original.attrs.keys():
+                    os.removexattr(fd, name)
+                for name, value in original.attrs.items():
+                    if name not in existing or os.getxattr(fd, name) != value:
+                        os.setxattr(fd, name, value)
+                require(take_snapshot(temp, init_replacement=path == CONFIG)
+                        .fingerprint() == original.fingerprint(data),
+                        "temporary config failed content or metadata verification")
+            os.fsync(stream.fileno())
+            if original is not None:
+                require(take_snapshot(path).fingerprint() == original.fingerprint(),
+                        "config changed since preflight; refusing to overwrite it")
+            if overwrite:
+                os.replace(temp, path)
+            else:
+                os.link(temp, path)
+                temp.unlink()
+            sync_dir(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def state_directory():
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    verify_directory(STATE, private=True)
+    sync_dir(STATE.parent)
+
+
+@contextlib.contextmanager
+def locked():
+    fd = os.open(STATE / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise StagingError("another staging operation holds the lock") from error
+        yield
+    finally:
+        os.close(fd)
+
+
+class Report:
+    def __init__(self, mode, total):
+        self.mode = mode
+        self.total = total
+        self.number = 0
+        self.phase = "preflight"
+        self.id = uuid.uuid4().hex
+        self.directory = STATE / self.id
+        self.path = self.directory / "audit.jsonl"
+        self.directory.mkdir(mode=0o700)
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        self.stream = os.fdopen(fd, "wb", buffering=0)
+        try:
+            sync_dir(self.directory)
+            sync_dir(STATE)
+            self.record("start", run_id=self.id, mode=mode, script_version=VERSION)
+        except BaseException:
+            self.stream.close()
+            raise
+
+    def record(self, event, **fields):
+        record = {"time": datetime.now(timezone.utc).isoformat(), "event": event,
+                  "step": self.phase, **fields}
+        data = (json.dumps(record, allow_nan=False) + "\n").encode()
+        require(self.stream.write(data) == len(data), "short write to the audit log")
+        os.fsync(self.stream.fileno())
+
+    def info(self, event, **fields):
+        self.record(event, **fields)
+        print("  {}: {}".format(event, json.dumps(fields)), flush=True)
+
+    @contextlib.contextmanager
+    def step(self, label):
+        self.number += 1
+        self.phase = label
+        progress = "[{}/{}] {}".format(self.number, self.total, label)
+        self.record("step_start", index=self.number, total=self.total)
+        print(progress + " - running", flush=True)
+        yield
+        self.record("step_pass", index=self.number, total=self.total)
+        print(progress + " - passed", flush=True)
+
+
+def run_file(run_id, name):
+    require(identifier(run_id, RUN_ID_PATTERN), "invalid run ID")
+    directory = STATE / run_id
+    verify_directory(directory, private=True)
+    return take_snapshot(directory / name).data
+
+
+def approved_plan(run_id):
+    data = run_file(run_id, "approved-plan.json")
+    events = run_file(run_id, "audit.jsonl").splitlines()
+    require(events, "dry run has no audit")
+    last = strict_json(events[-1], "dry-run audit")
+    require(last.get("event") == "finish" and last.get("approved_plan_sha256") == sha256(data),
+            "dry run did not finish with a matching audit; run a new dry run")
+    return strict_json(data, "approved plan")
+
+
+def pending_run():
+    path = STATE / "pending.json"
+    if not present(path):
+        return None
+    journal = strict_json(take_snapshot(path).data, "pending journal")
+    require(identifier(journal.get("run_id"), RUN_ID_PATTERN), "invalid pending journal; stop and escalate")
+    return journal["run_id"]
+
+
+def arm(run_id):
+    atomic_write(STATE / "pending.json", encode({"run_id": run_id}))
+
+
+def disarm():
+    (STATE / "pending.json").unlink()
+    sync_dir(STATE)
+
+
+def completed_no_change_apply(run_id):
+    events = run_file(run_id, "audit.jsonl").splitlines()
+    if not events:
+        return False
+    records = [strict_json(event, "apply audit") for event in events]
+    return (
+        records[0].get("mode") == "apply"
+        and records[-1].get("event") == "finish"
+        and any(record.get("event") == "no_change"
+                and record.get("reason") == "approved values already present"
+                for record in records)
+        and not any(record.get("event") == "write_intent" for record in records)
+    )
+
+
+def rollback_target(run_id, facts):
+    try:
+        transaction = run_file(run_id, "transaction.json")
+    except FileNotFoundError as error:
+        if completed_no_change_apply(run_id):
+            raise StagingError("this apply made no changes; nothing to roll back") from error
+        raise
+    target = strict_json(transaction, "transaction.json")
+    require(target.get("device") == facts,
+            "the hardware or installed build differs from the original transaction")
+    require(isinstance(target.get("before"), dict) and isinstance(target.get("after"), dict),
+            "rollback transaction is missing its configuration fingerprints")
+    current = take_snapshot(CONFIG)
+    require(current.fingerprint() in (target["before"], target["after"]),
+            "config differs from both transaction snapshots; refusing to overwrite it")
+    return target, current
+
+
+def recover(run_id, facts):
+    target, current = rollback_target(run_id, facts)
+    before = target["before"]
+    if current.fingerprint() == before:
+        return "original configuration already present"
+    backup = take_snapshot(STATE / run_id / "local.init.backup").data
+    require(current.fingerprint(backup) == before, "rollback backup verification failed")
+    atomic_write(CONFIG, backup, current)
+    require(take_snapshot(CONFIG).fingerprint() == before, "rollback verification failed")
+    return "restored and verified the original configuration"
+
+
+def stage_plan(profile_path, facts, report):
+    profile, digest = load_profile(profile_path)
+    match_profile(profile, facts)
+    original = take_snapshot(CONFIG)
+    updated, changes = plan_edit(original.data, profile["overrides"])
+    plan = {
+        "script_version": VERSION, "profile_sha256": digest, "device": facts,
+        "before": original.fingerprint(), "after": original.fingerprint(updated),
+        "changes": changes,
+    }
+    report.info("plan", profile_sha256=digest, changes=changes,
+                result="changes proposed" if changes else "no changes needed")
+    return original, updated, plan
+
+
+def apply_plan(report, original, updated, plan):
+    if not plan["changes"]:
+        report.info("no_change", reason="approved values already present")
+        return
+    atomic_write(report.directory / "local.init.backup", original.data)
+    atomic_write(report.directory / "transaction.json", encode(plan))
+    report.record("write_intent", before=plan["before"], after=plan["after"])
+    arm(report.id)
+    atomic_write(CONFIG, updated, original)
+    require(take_snapshot(CONFIG).fingerprint() == plan["after"],
+            "written configuration failed content or metadata verification")
+
+
+def create_profile(facts, report):
+    profile = {
+        "schema": 1,
+        "rpm_build": facts["rpm_build"],
+        "image_release": facts["image_release"],
+        "hardware": {
+            "dmi": facts["dmi"],
+            "pci_network": facts["pci_network"],
+            "memory_mib": {"min": facts["memory_mib"], "max": facts["memory_mib"]},
+        },
+        "overrides": {},
+    }
+    validate_profile(profile)
+    data = encode(profile)
+    require(len(data) <= MAX_BYTES, "generated profile exceeds the file size limit")
+    path = Path.cwd() / "approved.private.json"
+    try:
+        atomic_write(path, data, overwrite=False)
+    except FileExistsError as error:
+        raise StagingError("{} already exists; move it or run from another directory"
+                           .format(path)) from error
+    report.record("profile_created", path=str(path), profile_sha256=sha256(data))
+    return "Draft profile created at {}; review and qualify it before use".format(path)
+
+
+def execute(report, profile_path, target):
+    mode = report.mode
+    pending = pending_run()
+    require(pending is None or mode in ("inventory", "create-profile")
+            or (mode == "rollback" and target == pending),
+            "unfinished transaction (APPLY_RUN_ID: {}); use --rollback {} while still isolated"
+            .format(pending, pending))
+    with report.step("Read hardware and installed software"):
+        facts = inventory(report)
+    if mode == "inventory":
+        return "Inventory collected; no router changes", {}
+    if mode == "create-profile":
+        with report.step("Write draft private profile"):
+            message = create_profile(facts, report)
+        return message, {}
+    with report.step("Check local configuration, Mist status, and services"):
+        safe_config_directory()
+        running = check_staging_state(report, allow_running=True)
+    if mode == "rollback":
+        with report.step("Validate rollback transaction"):
+            report.record("rollback_intent", transaction=target)
+            rollback_target(target, facts)
+        with report.step("Stop SSR and Salt services"):
+            stop_services(report, running)
+        with report.step("Restore and verify original configuration"):
+            check_staging_state(report)
+            if pending is None:
+                arm(target)
+            message = recover(target, facts)
+            report.info("rollback_verified", transaction=target, result=message)
+        return ("Rollback verified; services remain stopped; online commissioning is still pending",
+                {})
+
+    with report.step("Validate profile and calculate exact changes"):
+        original, updated, plan = stage_plan(profile_path, facts, report)
+        if mode == "apply":
+            report.record("reviewed_plan", dry_run_id=target)
+            require(approved_plan(target) == plan,
+                    "profile, hardware, software or local configuration changed; run a new dry run")
+    if mode == "dry-run":
+        with report.step("Record plan for review"):
+            data = encode(plan)
+            atomic_write(report.directory / "approved-plan.json", data)
+            report.info("service_plan", stop=running,
+                        result="apply will stop these services" if running
+                        else "SSR and Salt already stopped")
+        message = "Dry run passed; local config unchanged; online checks pending"
+        if running:
+            message += "; apply will stop " + ", ".join(running)
+        return message, {"approved_plan_sha256": sha256(data)}
+
+    with report.step("Stop SSR and Salt services"):
+        stop_services(report, running)
+    with report.step("Apply and verify approved changes"):
+        check_staging_state(report)
+        require(take_snapshot(CONFIG).fingerprint() == plan["before"],
+                "local configuration changed since preflight; run a new dry run")
+        apply_plan(report, original, updated, plan)
+    report.info("pending", checks=["Conductor first contact and sync", "post-reboot forwarding",
+                                  "post-highstate effective settings", "Mist eligibility and cutover"])
+    return (("Locally staged" if plan["changes"] else "No router changes needed")
+            + "; SSR and Salt remain stopped; online checks pending"), {}
+
+
+def report_failure(report, error):
+    message = "interrupted" if isinstance(error, KeyboardInterrupt) else str(error)
+    print("FAILED: {}: {}".format(report.phase, message), file=sys.stderr, flush=True)
+    try:
+        report.record("failure", error=message)
+    except (OSError, StagingError) as audit_error:
+        print("AUDIT WRITE FAILED: {}".format(audit_error), file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def recover_after_failure(report, target, audit_ok):
+    pending = pending_run()
+    if report.mode == "apply" and pending == report.id:
+        # The prior durable write intent authorizes restoring only this snapshot.
+        check_staging_state(QUIET)
+        result = recover(report.id, inventory(QUIET))
+        print("Automatic rollback: " + result, file=sys.stderr, flush=True)
+        require(audit_ok, "audit unavailable; repeat --rollback to record recovery")
+        report.info("automatic_rollback", result=result)
+        disarm()
+    elif report.mode == "rollback" and pending == target:
+        print("ROLLBACK INCOMPLETE: keep isolated; inspect the audit and recovery journal.",
+              file=sys.stderr, flush=True)
+
+
+def run_operation(mode, profile=None, target=None):
+    report = None
+    message = None
+    try:
+        require(sys.platform == "linux" and os.geteuid() == 0,
+                "staging operations require root on a qualified Linux SSR router")
+        state_directory()
+        steps, id_label = MODES[mode]
+        report = Report(mode, steps)
+        print("{}: {}\nAudit: {}".format(id_label, report.id, report.path), flush=True)
+        with locked():
+            try:
+                message, finish = execute(report, profile, target)
+                report.record("finish", result=message, **finish)
+                if mode in ("apply", "rollback") and pending_run() is not None:
+                    disarm()
+            except FAILURES as error:
+                message = None
+                audit_ok = report_failure(report, error)
+                try:
+                    recover_after_failure(report, target, audit_ok)
+                except FAILURES as recovery_error:
+                    report_failure(report, recovery_error)
+                    print("RECOVERY INCOMPLETE: keep isolated; inspect the audit and recovery "
+                          "journal.", file=sys.stderr, flush=True)
+        if message is not None:
+            print(message + ". Audit: " + str(report.path), flush=True)
+            return report.id
+    except FAILURES as error:
+        if report is None:
+            message = "interrupted" if isinstance(error, KeyboardInterrupt) else str(error)
+            print("FAILED: {}. No router changes performed.".format(message),
+                  file=sys.stderr, flush=True)
+            return None
+        report_failure(report, error)
+    finally:
+        if report is not None:
+            report.stream.close()
+    failure = ("Profile creation failed" if mode == "create-profile"
+               else "DO NOT SHIP: staging or recovery failed")
+    print("{}. See {}.".format(failure, report.path), file=sys.stderr, flush=True)
+    return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Prepare a clean SSR 7.0.7 router offline before commissioning.",
+        epilog="Help and version need no root access. All other modes require root on a "
+               "qualified Linux SSR router and write a private audit under /var/lib/router-staging.",
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--version", action="version", version="router-staging " + VERSION,
+                      help="print the embedded script version and exit")
+    mode.add_argument("--inventory", action="store_true",
+                      help="report SSR build, hardware, and memory for profile qualification "
+                           "without changing router configuration")
+    mode.add_argument("--create-profile", action="store_true",
+                      help="write a draft approved.private.json in the current directory from "
+                           "system inventory, with empty overrides; never overwrite a file")
+    mode.add_argument("--dry-run", action="store_true",
+                      help="validate the profile and router, preview changes and service stops, "
+                           "and print a DRY_RUN_ID; leave configuration and services unchanged")
+    mode.add_argument("--apply", metavar="DRY_RUN_ID",
+                      help="use the ID printed by a successful dry run; recheck the plan, stop SSR "
+                           "and Salt, apply approved changes, and print an APPLY_RUN_ID for rollback")
+    mode.add_argument("--stage", action="store_true",
+                      help="run a dry run and, if it passes, apply its plan without pausing "
+                           "for review; no ID is needed")
+    mode.add_argument("--rollback", metavar="APPLY_RUN_ID",
+                      help="use the ID printed by apply or stage to restore the saved configuration "
+                           "on an isolated, uncommissioned router")
+    parser.add_argument("--profile", metavar="PATH", type=Path,
+                        help="path to the private, approved hardware profile JSON; required with "
+                             "--dry-run, --apply, and --stage; not accepted in other modes")
+    args = parser.parse_args(argv)
+    for label, value in (("DRY_RUN_ID", args.apply), ("APPLY_RUN_ID", args.rollback)):
+        if value is not None and not identifier(value, RUN_ID_PATTERN):
+            parser.error("{} must contain 32 lowercase hexadecimal characters".format(label))
+    mode = next(name for name in ("inventory", "create-profile", "dry-run", "apply", "stage",
+                                  "rollback") if getattr(args, name.replace("-", "_")))
+    if bool(args.profile) != (mode in ("dry-run", "stage", "apply")):
+        parser.error("--profile is required only with --dry-run, --stage or --apply")
+    target = args.apply or args.rollback
+
+    if mode == "stage":
+        print("Phase 1/2: Dry run", flush=True)
+        target = run_operation("dry-run", args.profile)
+        if target is None:
+            return 1
+        mode = "apply"
+        print("Phase 2/2: Apply plan from DRY_RUN_ID " + target, flush=True)
+    return 0 if run_operation(mode, args.profile, target) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
