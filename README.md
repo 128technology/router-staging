@@ -15,7 +15,7 @@ Keep the router isolated from management networks, and don't run other configura
 
 The script manages the `salt-minion` and `128T` services itself. Dry run reports which are running and that apply will stop them, but it doesn't stop anything. Apply and rollback stop Salt first, so it can't restart SSR, then stop SSR and confirm both are inactive before touching `local.init`. They only stop services after the profile or rollback transaction checks pass. A service in the `failed` state blocks staging until you check its journal. The services stay stopped afterward. They start again at the next reboot or when you start them through the supported procedure.
 
-## Download, verify, and unpack
+## Download, transfer, and unpack
 
 On a connected workstation, download the release archive and its SHA-256 checksum:
 
@@ -26,71 +26,20 @@ Use the browser's **Download** or **Save** option. Do not open the archive, extr
 
 For another version, download the archive and checksum from the same release's **Assets** list on the [GitHub Releases page](https://github.com/128technology/router-staging/releases). Do not use the automatically generated **Source code** archive. Keep the version number and filenames consistent in the commands below.
 
-### Optional: check the SHA-256 checksum
-
-This check detects an incomplete or altered transfer. By itself, a checksum downloaded from the same source as the archive does not prove who published it.
-
-On Linux, from the directory containing both downloaded files, run:
-
-```sh
-sha256sum -c router-staging-0.4.0.tar.gz.sha256
-```
-
-On macOS, use:
-
-```sh
-shasum -a 256 -c router-staging-0.4.0.tar.gz.sha256
-```
-
-On Windows, open PowerShell in the download directory and run:
-
-```powershell
-$expected = ((Get-Content -Raw .\router-staging-0.4.0.tar.gz.sha256).Trim() -split '\s+')[0]
-$actual = (Get-FileHash .\router-staging-0.4.0.tar.gz -Algorithm SHA256).Hash
-if ($actual -ne $expected) { throw "SHA-256 mismatch; stop and download both files again." }
-"SHA-256 verified"
-```
-
-### Optional: verify release authenticity with GPG
-
-GPG verification confirms that the archive was signed by the holder of the release key. This step is optional for sites that accept GitHub's HTTPS release download as their trust mechanism. If your site requires signature verification but your workstation does not have an approved GPG tool, ask your support contact to verify the signature on an approved workstation before transferring the archive. GPG is not needed on the router.
-
-Download these two additional assets from the same release:
-
-- [Detached signature](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz.asc)
-- [Public signing key](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-signing-key.asc)
-
-From the directory containing the downloaded files, inspect the key and verify the signature:
-
-```sh
-gpg --show-keys --with-fingerprint router-staging-signing-key.asc
-```
-
-Confirm the displayed full fingerprint with your support contact or another trusted channel. Expected fingerprint: `CCB40518F053E4B6050D2D2D82722F81A02FFDA7`. If it matches, verify the signature:
-
-```sh
-gpg --dearmor --output router-staging-release.gpg router-staging-signing-key.asc &&
-  gpgv --keyring "$PWD/router-staging-release.gpg" \
-    router-staging-0.4.0.tar.gz.asc router-staging-0.4.0.tar.gz
-```
-
-Stop if the fingerprint differs or signature verification fails. Do not extract or run an unverified archive when your site's policy requires GPG verification.
+Workstation checksum and GPG verification are optional. The router checks the checksum again after transfer as part of the commands below. For workstation verification steps, see [Verify a release](docs/verify-release.md).
 
 ### On the router: transfer, check, and unpack
 
-Using approved media, copy the original archive and its checksum into your router user's home directory (`~`). Do not copy an automatically extracted or re-compressed archive. Then, as a regular user, paste these commands on the router:
+Using approved media, copy the original archive and its checksum into the same directory on the router. Do not copy an automatically extracted or re-compressed archive. Then, from that directory, paste these commands on the router:
 
 ```sh
-cd "$HOME" &&
-sha256sum -c router-staging-0.4.0.tar.gz.sha256 &&
-workdir=$(mktemp -d "$HOME/router-staging-work.XXXXXXXX") &&
-tar -xzf router-staging-0.4.0.tar.gz -C "$workdir" &&
-cd "$workdir/router-staging-0.4.0" &&
-/usr/bin/python3 -c 'import sys; print("Python " + sys.version.split()[0]); sys.exit(0 if sys.version_info >= (3, 9) else "router-staging requires Python 3.9 or later")' &&
+sha256sum -c router-staging-0.4.0.tar.gz.sha256
+tar -xzf router-staging-0.4.0.tar.gz
+cd router-staging-0.4.0
 ./router-staging --version
 ```
 
-The checksum is checked again after transfer. If it fails, stop and copy the original archive and checksum again; do not re-compress the archive. The Python check reports the installed interpreter version before starting the tool. The router needs `/usr/bin/python3` 3.9 or later, RPM, and systemd; the script installs no dependencies and needs no internet connection.
+The checksum is checked again after transfer. If it fails, stop and copy the original archive and checksum again; do not re-compress the archive. The script reports the required and detected Python versions if the installed version is too old. The router needs `/usr/bin/python3` 3.9 or later, RPM, and systemd; the script installs no dependencies and needs no internet connection.
 
 Run the quick-start commands from the extracted directory, keeping the script and `profiles/` together. If you use a custom profile, transfer it too. The script does not check for or install updates.
 
