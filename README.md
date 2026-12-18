@@ -1,13 +1,13 @@
 # Router Staging
 
-`router-staging` prepares a clean SSR 7.0.7 router offline in preparation for onboarding to either a Mist-managed or conductor-managed environment. It selects the built-in profile that matches the router's visible memory (8 GB or 16 GB), or uses a custom profile you supply, then applies only the `local.init` overrides listed in that profile. Every run produces a full audit of operations, and changes can be rolled back before commissioning.
+`router-staging` prepares a clean SSR router offline for onboarding to a Mist-managed or Conductor-managed environment. It selects the built-in profile that matches the router's visible memory (8 GB or 16 GB), or uses a custom profile you supply, then applies only the `local.init` overrides listed in that profile. Every run produces a full audit, and changes can be rolled back before commissioning.
 
 The tool does not install or upgrade SSR, set router identity, commission a replacement, or migrate a router to Mist.
 
 ## Before you start
 
 You need:
-- The exact SSR 7.0.7 build you plan to deploy. The system must already have `/usr/bin/python3` (3.9 or later), RPM, and systemd. The script installs no dependencies and needs no internet connection.
+- A supported SSR release. Run `--dry-run` to check the installed release before applying changes. The system must already have `/usr/bin/python3` (3.9 or later), RPM, and systemd. The script installs no dependencies and needs no internet connection.
 - A fresh installation with a product-generated `local.init`.
 - The complete release archive. The script looks for its built-in profiles in the `profiles` directory next to it. For hardware the built-in profiles don't cover, a private custom profile qualified for that build and hardware variant.
 
@@ -15,23 +15,50 @@ Keep the router isolated from management networks, and don't run other configura
 
 The script manages the `salt-minion` and `128T` services itself. Dry run reports which are running and that apply will stop them, but it doesn't stop anything. Apply and rollback stop Salt first, so it can't restart SSR, then stop SSR and confirm both are inactive before touching `local.init`. They only stop services after the profile or rollback transaction checks pass. A service in the `failed` state blocks staging until you check its journal. The services stay stopped afterward. They start again at the next reboot or when you start them through the supported procedure.
 
+## Download, verify, and unpack
+
 <!-- TODO: After the first GitHub upload, link "download the release archive" to the versioned release asset. See .github/instructions/release-reminders.instructions.md. -->
-On a connected workstation, download the release archive (`router-staging-<version>.tar.gz`) and its `.sha256` checksum and `.asc` signature from the project's GitHub release. Get `router-staging-signing-key.asc` too. Import the key, and confirm its fingerprint matches the one published by your support team through a trusted channel, not only the one on the release page. Then verify the files:
+On a connected workstation, open the [GitHub Releases page](https://github.com/128technology/router-staging/releases) and choose the version you want. Download the release archive from that release's **Assets** list, not the automatically generated **Source code** archive. Save all four files in one directory:
+
+- `router-staging-<version>.tar.gz`
+- `router-staging-<version>.tar.gz.sha256`
+- `router-staging-<version>.tar.gz.asc` (detached signature)
+- `router-staging-signing-key.asc` (public key)
+
+From your download directory, display the public key's fingerprint:
 
 ```sh
-gpg --import router-staging-signing-key.asc
-gpg --verify router-staging-<version>.tar.gz.asc router-staging-<version>.tar.gz
-sha256sum -c router-staging-<version>.tar.gz.sha256
+gpg --show-keys --with-fingerprint router-staging-signing-key.asc
 ```
 
-Transfer the verified archive to the router and unpack it:
+Confirm the file contains only the expected public key and that its full fingerprint matches the one from a trusted source, such as your support contact. Then check the signature against that key and verify the checksum. Replace `0.3.1` with the version you downloaded:
 
 ```sh
-tar -xzf router-staging-<version>.tar.gz
-cd router-staging-<version>
+version=0.3.1
+archive="router-staging-$version.tar.gz"
+gpg --dearmor --output router-staging-release.gpg router-staging-signing-key.asc &&
+  gpgv --keyring "$PWD/router-staging-release.gpg" "$archive.asc" "$archive" &&
+  sha256sum -c "$archive.sha256"
 ```
 
-Keep the script and its `profiles` directory together. If you use a custom profile, transfer it too. The script does not check for or install updates.
+On macOS, use `shasum -a 256 -c "$archive.sha256"` in place of `sha256sum`. Stop if either check fails.
+
+Transfer the verified archive and its checksum to the isolated router using approved media. On the router, as a regular user, set the same version and replace `/path/to/transfer-media` with the directory holding those two files:
+
+```sh
+version=0.3.1
+archive="router-staging-$version.tar.gz"
+media=/path/to/transfer-media
+workdir=$(mktemp -d "$HOME/router-staging-work.XXXXXXXX") &&
+  cd "$workdir" &&
+  cp "$media/$archive" "$media/$archive.sha256" . &&
+  sha256sum -c "$archive.sha256" &&
+  tar -xzf "$archive" &&
+  cd "router-staging-$version" &&
+  ./router-staging --version
+```
+
+The checksum recheck detects transfer errors; it does not replace signature verification. GnuPG is not needed on the router. Run the quick-start commands from the extracted directory, keeping the script and `profiles/` together. If you use a custom profile, transfer it too. The script does not check for or install updates.
 
 ## Quick start
 
@@ -97,9 +124,9 @@ Without `--profile`, the script reads every `*.json` file in the `profiles` dire
 | [`8gb`](profiles/8gb.json) | 6144–10239 | `juteMaxBufferSize` and reduced `sysLimitsOverride` table sizes |
 | [`16gb`](profiles/16gb.json) | 10240–20479 | `juteMaxBufferSize` only |
 
-The script stops without changes if no profile matches, if more than one matches, or if any built-in profile is invalid. Built-in profiles leave out `rpm_build`, so they work with any SSR 7.0.7 build; the script still refuses other SSR versions.
+The script stops without changes if no profile matches, if more than one matches, or if any built-in profile is invalid. Built-in profiles do not pin an exact RPM build, but the script still rejects unsupported SSR releases.
 
-The values come from production 8 GB and 16 GB store routers running SSR 7.0.7. Both lower `juteMaxBufferSize` from the product default of `83886064`. The 8 GB profile also reduces the forwarding table sizes to fit the smaller memory. The profiles deliberately leave other `local.init` settings in those routers alone:
+The values come from production 8 GB and 16 GB store routers. Both lower `juteMaxBufferSize` from the product default of `83886064`. The 8 GB profile also reduces the forwarding table sizes to fit the smaller memory. The profiles deliberately leave other `local.init` settings in those routers alone:
 - Hugepages (`memdomains`, `platformApplications`) are sized automatically by SSR.
 - The forwarding core count (`cpuProperties.cores`) comes from router configuration.
 - The `secureCommunication` keepalive values equal the product defaults.
@@ -171,7 +198,13 @@ The [release workflow](.github/workflows/release.yml) publishes GitHub releases.
 - `GPG_PRIVATE_KEY`: the ASCII-armored private signing key (`gpg --armor --export-secret-keys <key-id>`).
 - `GPG_PASSPHRASE`: the key's passphrase.
 
-Publish the key's fingerprint through a channel your customers already trust.
+Commit the [public signing key](router-staging-signing-key.asc) before tagging a release. When rotating the key or updating its expiry, refresh the repository secrets and commit the updated public export:
+
+```sh
+gpg --armor --export "$SIGNING_KEY_FINGERPRINT" > router-staging-signing-key.asc
+```
+
+Set `SIGNING_KEY_FINGERPRINT` to the signing key's primary fingerprint. Never commit a private export or passphrase. Publish the key's fingerprint through a channel your customers already trust.
 
 To publish, push the version bump to `main`, then push a tag that matches the embedded version:
 
@@ -183,9 +216,9 @@ git push origin v<version>
 The workflow runs these steps, and stops at the first failure without publishing:
 1. Check that the tag matches `router-staging --version`.
 2. Run the tests as root in an AlmaLinux 9 container, using its system Python 3.9.
-3. Build and sign the archive.
+3. Check that the committed public key matches the public export from the CI signing key, then build and sign the archive.
 4. Verify the signature and checksum.
-5. Create the release with the archive, `.sha256`, `.asc`, and `router-staging-signing-key.asc`.
+5. Create the release with the archive, its checksum and signature, and the committed public key.
 
 Before publishing, check the release package and reachable Git history for private deployment information. Test the exact signed artifact offline on every supported hardware and software combination, including repeat runs, interrupted-write recovery, and audit-write failures.
 

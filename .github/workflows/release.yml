@@ -42,6 +42,15 @@ jobs:
           fi
           printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
           fingerprint="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+          if [ -z "$fingerprint" ]; then
+            echo "::error::GPG_PRIVATE_KEY did not provide a secret key"
+            exit 1
+          fi
+          gpg --batch --armor --export "$fingerprint" > "$RUNNER_TEMP/router-staging-signing-key.asc"
+          if ! cmp -s router-staging-signing-key.asc "$RUNNER_TEMP/router-staging-signing-key.asc"; then
+            echo "::error::Commit the public export for signing key $fingerprint as router-staging-signing-key.asc before tagging"
+            exit 1
+          fi
           echo "GPG_FINGERPRINT=$fingerprint" >> "$GITHUB_ENV"
 
       - name: Build, sign and verify
@@ -52,7 +61,7 @@ jobs:
           archive="dist/router-staging-${GITHUB_REF_NAME#v}.tar.gz"
           gpg --batch --verify "$archive.asc" "$archive"
           (cd dist && sha256sum -c "$(basename "$archive").sha256")
-          gpg --armor --export "$GPG_FINGERPRINT" > dist/router-staging-signing-key.asc
+          cp router-staging-signing-key.asc dist/
 
       - name: Publish GitHub release
         env:
