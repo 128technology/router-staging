@@ -20,7 +20,7 @@ import tempfile
 import uuid
 
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 SSR_VERSION = "7.0.7"
 CONFIG = Path("/etc/128technology/local.init")
 IMAGE = CONFIG.parent / "version-info/SSR-IMG-release"

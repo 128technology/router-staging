@@ -17,13 +17,14 @@ The script manages the `salt-minion` and `128T` services itself. Dry run reports
 
 ## Download, verify, and unpack
 
-<!-- TODO: After the first GitHub upload, link "download the release archive" to the versioned release asset. See .github/instructions/release-reminders.instructions.md. -->
-On a connected workstation, open the [GitHub Releases page](https://github.com/128technology/router-staging/releases) and choose the version you want. Download the release archive from that release's **Assets** list, not the automatically generated **Source code** archive. Save all four files in one directory:
+On a connected workstation, save all four v0.3.1 release files in one directory:
 
-- `router-staging-<version>.tar.gz`
-- `router-staging-<version>.tar.gz.sha256`
-- `router-staging-<version>.tar.gz.asc` (detached signature)
-- `router-staging-signing-key.asc` (public key)
+- [Release archive](https://github.com/128technology/router-staging/releases/download/v0.3.1/router-staging-0.3.1.tar.gz)
+- [SHA-256 checksum](https://github.com/128technology/router-staging/releases/download/v0.3.1/router-staging-0.3.1.tar.gz.sha256)
+- [Detached signature](https://github.com/128technology/router-staging/releases/download/v0.3.1/router-staging-0.3.1.tar.gz.asc)
+- [Public signing key](https://github.com/128technology/router-staging/releases/download/v0.3.1/router-staging-signing-key.asc)
+
+For another version, get all four files from the same release's **Assets** list on the [GitHub Releases page](https://github.com/128technology/router-staging/releases). Do not use the automatically generated **Source code** archive.
 
 From your download directory, display the public key's fingerprint:
 
