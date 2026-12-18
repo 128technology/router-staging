@@ -182,7 +182,7 @@ git push origin v<version>
 
 The workflow runs these steps, and stops at the first failure without publishing:
 1. Check that the tag matches `router-staging --version`.
-2. Run the tests as root with Python 3.9.
+2. Run the tests as root in an AlmaLinux 9 container, using its system Python 3.9.
 3. Build and sign the archive.
 4. Verify the signature and checksum.
 5. Create the release with the archive, `.sha256`, `.asc`, and `router-staging-signing-key.asc`.

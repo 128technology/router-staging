@@ -16,11 +16,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # EL9 ships Python 3.9; test against it so newer syntax cannot slip in.
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.9"
-
       - name: Check tag matches embedded version
         run: |
           actual="$(./router-staging --version)"
@@ -30,8 +25,12 @@ jobs:
             exit 1
           fi
 
-      - name: Run tests as root
-        run: sudo "$(command -v python3)" -m unittest discover -s tests -v
+      # Test as root with the EL9 system Python that SSR 7.0.7 routers use.
+      - name: Run tests on EL9
+        run: >-
+          docker run --rm --network none -v "$PWD:/work:ro" -w /work
+          -e PYTHONDONTWRITEBYTECODE=1 almalinux:9
+          /usr/bin/python3 -m unittest discover -s tests -v
 
       - name: Import signing key
         env:
