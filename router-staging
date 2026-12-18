@@ -20,7 +20,7 @@ import tempfile
 import uuid
 
 
-VERSION = "0.3.2"
+VERSION = "1.0.0"
 SSR_VERSION = "7.0.7"
 CONFIG = Path("/etc/128technology/local.init")
 IMAGE = CONFIG.parent / "version-info/SSR-IMG-release"
@@ -122,10 +122,6 @@ def identifier(value, pattern):
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
 
-def valid_release(value):
-    return value is None or identifier(value, RELEASE)
-
-
 def valid_dmi(dmi):
     return all((key == "board_name" and value is None) or identifier(value, PRINTABLE)
                for key, value in dmi.items())
@@ -156,8 +152,8 @@ def validate_profile(profile):
     require("rpm_build" not in profile
             or identifier(profile["rpm_build"], r"7\.0\.7-[0-9A-Za-z._+-]{1,160}"),
             "profile: expected exact 7.0.7 RPM version-release.arch")
-    require(valid_release(profile.get("image_release")),
-            "profile: invalid image release (null means package-based install)")
+    require("image_release" not in profile or identifier(profile["image_release"], RELEASE),
+            "profile: image_release must be a valid release string when supplied")
     hw = profile["hardware"]
     object_fields(hw, ("memory_mib",), "hardware", optional=("dmi", "pci_network"))
     if "dmi" in hw:
@@ -234,8 +230,12 @@ def inventory(report):
     rpm = probe(report, "/usr/bin/rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}.%{ARCH}\\n", "128T")
     require(identifier(rpm, r"[0-9A-Za-z._+-]{1,180}"),
             "expected one installed SSR RPM build")
-    release = text(IMAGE) if present(IMAGE) else None
-    require(valid_release(release), "image release marker is empty or invalid")
+    try:
+        release = text(IMAGE)
+    except FileNotFoundError as error:
+        raise StagingError("image release marker missing at {}; package-based SSR "
+                           "installations are not supported".format(IMAGE)) from error
+    require(identifier(release, RELEASE), "image release marker is empty or invalid")
     try:
         unit = uuid.UUID(text(DMI / "product_uuid"))
     except ValueError as error:
@@ -259,6 +259,29 @@ def inventory(report):
     }
     report.info("inventory", **result)
     return result
+
+
+def format_inventory(facts):
+    dmi = facts["dmi"]
+    lines = [
+        "  SSR build: " + facts["rpm_build"],
+        "  Image release: " + facts["image_release"],
+        "  System vendor: " + dmi["sys_vendor"],
+        "  Product name: " + dmi["product_name"],
+        "  Board name: " + (dmi["board_name"] or "Not reported by firmware"),
+        "  Visible memory: {} MiB".format(facts["memory_mib"]),
+        "  Hardware fingerprint (SHA-256): " + facts["unit_fingerprint"],
+        "  PCI network controllers:",
+    ]
+    for address, device in sorted(facts["pci_network"].items()):
+        values = (address, *(device[key] for key in PCI_KEYS))
+        lines.append(
+            "    {}: vendor {}, device {}, subsystem vendor {}, subsystem device {}"
+            .format(*(ascii(value)[1:-1] for value in values))
+        )
+    if not facts["pci_network"]:
+        lines.append("    None detected")
+    return "\n".join(lines)
 
 
 def profile_mismatch(profile, facts):
@@ -573,6 +596,12 @@ class Report:
 
     def info(self, event, **fields):
         self.record(event, **fields)
+        if self.mode == "inventory":
+            if event == "inventory":
+                print(format_inventory(fields), flush=True)
+                return
+            if event == "dmi_unavailable":
+                return  # The inventory summary already explains the missing board name.
         print("  {}: {}".format(event, json.dumps(fields)), flush=True)
 
     @contextlib.contextmanager
@@ -706,7 +735,7 @@ def create_profile(facts, report):
     validate_profile(profile)
     data = encode(profile)
     require(len(data) <= MAX_BYTES, "generated profile exceeds the file size limit")
-    path = Path.cwd() / "approved.private.json"
+    path = Path.cwd() / "router-profile-draft.json"
     try:
         atomic_write(path, data, overwrite=False)
     except FileExistsError as error:
@@ -863,7 +892,7 @@ def main(argv=None):
                       help="report SSR build, hardware, and memory for profile qualification "
                            "without changing router configuration")
     mode.add_argument("--create-profile", action="store_true",
-                      help="write a draft approved.private.json in the current directory from "
+                      help="write a draft router-profile-draft.json in the current directory from "
                            "system inventory, with empty overrides; never overwrite a file")
     mode.add_argument("--dry-run", action="store_true",
                       help="validate the profile and router, preview changes and service stops, "

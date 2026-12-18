@@ -31,7 +31,7 @@ class CliInformationTest(unittest.TestCase):
             "-h, --help show",
             "--version print the embedded script version",
             "--inventory report SSR build, hardware, and memory",
-            "--create-profile write a draft approved.private.json",
+            "--create-profile write a draft router-profile-draft.json",
             "--dry-run validate the profile and router",
             "--apply DRY_RUN_ID use the ID printed by a successful dry run",
             "--stage run a dry run and, if it passes, apply its plan",
@@ -65,9 +65,11 @@ class InventoryTest(unittest.TestCase):
                 (nic / key).write_text("0x1234\n")
             meminfo = root / "meminfo"
             meminfo.write_text("MemTotal: 4194304 kB\n")
+            image = root / "image"
+            image.write_text("example-image\n")
             profile_path = root / "profile.json"
             report = Mock()
-            with patch.multiple(staging, DMI=dmi, PCI=pci, IMAGE=root / "image",
+            with patch.multiple(staging, DMI=dmi, PCI=pci, IMAGE=image,
                                 MEMINFO=meminfo), \
                     patch.object(staging, "probe", return_value="7.0.7-example.el9.x86_64"):
                 facts = staging.inventory(report)
@@ -76,7 +78,8 @@ class InventoryTest(unittest.TestCase):
                                     and event.kwargs["field"] == "board_name"
                                     for event in report.info.call_args_list))
                 profile_path.write_text(json.dumps({
-                    "schema": 1, "rpm_build": facts["rpm_build"], "image_release": None,
+                    "schema": 1, "rpm_build": facts["rpm_build"],
+                    "image_release": "example-image",
                     "hardware": {
                         "dmi": facts["dmi"], "pci_network": facts["pci_network"],
                         "memory_mib": {"min": 4096, "max": 4096},
@@ -92,6 +95,17 @@ class InventoryTest(unittest.TestCase):
                 (dmi / "board_name").write_text("Example Board\n")
                 with self.assertRaisesRegex(staging.StagingError, "dmi does not match"):
                     staging.match_profile(profile, staging.inventory(staging.QUIET))
+
+    def test_inventory_requires_an_image_release_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "image"
+            with patch.object(staging, "IMAGE", image), \
+                    patch.object(staging, "probe", return_value="7.0.7-example.el9.x86_64"):
+                with self.assertRaisesRegex(staging.StagingError, "package-based SSR"):
+                    staging.inventory(staging.QUIET)
+                image.touch()
+                with self.assertRaisesRegex(staging.StagingError, "image release marker is empty"):
+                    staging.inventory(staging.QUIET)
 
     def test_optional_identity_fields_are_checked_only_when_listed(self):
         nic = {"0000:01:00.0": dict.fromkeys(staging.PCI_KEYS, "0x1234")}
@@ -112,8 +126,10 @@ class InventoryTest(unittest.TestCase):
         with self.assertRaisesRegex(staging.StagingError, "omit it to skip"):
             staging.validate_profile(profile)
         del profile["hardware"]["pci_network"]
+        with self.assertRaisesRegex(staging.StagingError, "image_release must be a valid"):
+            staging.validate_profile(dict(profile, image_release=None))
         for key, listed, mismatch in (
-                ("image_release", (profile, "image_release"), None),
+                ("image_release", (profile, "image_release"), "other-image"),
                 ("dmi", (profile["hardware"], "dmi"), dict(facts["dmi"], board_name="Other")),
                 ("pci_network", (profile["hardware"], "pci_network"),
                  {"0000:02:00.0": nic["0000:01:00.0"]})):
@@ -132,7 +148,7 @@ class InventoryTest(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0,
                      "transaction tests require root on isolated Linux")
 class BuiltInProfileTest(unittest.TestCase):
-    facts = {"rpm_build": "7.0.7-example.el9.x86_64", "image_release": None,
+    facts = {"rpm_build": "7.0.7-example.el9.x86_64", "image_release": "example-image",
              "dmi": dict.fromkeys(staging.DMI_KEYS, "Example"), "pci_network": {}}
 
     def select(self, memory, path=None):
@@ -199,12 +215,12 @@ class TransactionTest(unittest.TestCase):
         self.ports = {"0000:01:00.0": dict.fromkeys(staging.PCI_KEYS, "0x1234")}
         self.dmi = dict.fromkeys(staging.DMI_KEYS, "Example")
         self.facts = {
-            "rpm_build": "7.0.7-example.el9.x86_64", "image_release": None,
+            "rpm_build": "7.0.7-example.el9.x86_64", "image_release": "example-image",
             "unit_fingerprint": "synthetic-fingerprint", "dmi": self.dmi,
             "pci_network": self.ports, "memory_mib": 7200,
         }
         self.payload = {
-            "schema": 1, "rpm_build": self.facts["rpm_build"], "image_release": None,
+            "schema": 1, "rpm_build": self.facts["rpm_build"], "image_release": "example-image",
             "hardware": {
                 "dmi": self.dmi, "pci_network": self.ports,
                 "memory_mib": {"min": 7000, "max": 7500},
@@ -249,6 +265,35 @@ class TransactionTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(audit.stat().st_mode), 0o600)
         return [json.loads(line) for line in audit.read_text().splitlines()]
 
+    def test_inventory_formats_stdout_without_changing_audit_data(self):
+        self.dmi["board_name"] = None
+
+        def collect(report):
+            report.info("dmi_unavailable", field="board_name")
+            report.info("inventory", **self.facts)
+            return self.facts
+
+        with patch.object(staging, "inventory", side_effect=collect):
+            code, run_id, output = self.cli("--inventory")
+            self.assertEqual(code, 0, output)
+            self.assertIn("SSR build: 7.0.7-example.el9.x86_64", output)
+            self.assertIn("Image release: example-image", output)
+            self.assertIn("Board name: Not reported by firmware", output)
+            self.assertIn("Visible memory: 7200 MiB", output)
+            self.assertIn("Hardware fingerprint (SHA-256): synthetic-fingerprint", output)
+            self.assertIn("0000:01:00.0: vendor 0x1234, device 0x1234, "
+                          "subsystem vendor 0x1234, subsystem device 0x1234", output)
+            self.assertNotIn('"pci_network"', output)
+            events = self.events(run_id)
+            entry, = [event for event in events if event["event"] == "inventory"]
+            self.assertEqual({key: entry[key] for key in self.facts}, self.facts)
+            self.assertTrue(any(event["event"] == "dmi_unavailable" for event in events))
+
+            self.facts["pci_network"] = {}
+            code, _, output = self.cli("--inventory")
+            self.assertEqual(code, 0, output)
+            self.assertIn("PCI network controllers:\n    None detected", output)
+
     def test_dry_run_audits_why_the_configuration_file_was_rejected(self):
         os.chown(self.config, 0, 12345)
         self.config.chmod(0o664)
@@ -285,7 +330,7 @@ class TransactionTest(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertIn("[2/2]", output)
         self.assertIn("review and qualify", output)
-        path = self.root / "approved.private.json"
+        path = self.root / "router-profile-draft.json"
         profile, digest = staging.load_profile(path)
         self.assertEqual(profile, {
             "schema": 1,
@@ -308,7 +353,7 @@ class TransactionTest(unittest.TestCase):
         self.assertEqual(code, 0, output)
 
     def test_create_profile_does_not_replace_an_existing_profile(self):
-        path = self.root / "approved.private.json"
+        path = self.root / "router-profile-draft.json"
         for symlink in (False, True):
             with self.subTest(symlink=symlink):
                 saved = self.profile if symlink else path
@@ -330,7 +375,7 @@ class TransactionTest(unittest.TestCase):
             code, _, output = self.cli("--create-profile")
         self.assertEqual(code, 1, output)
         self.assertIn("expected exact 7.0.7 RPM", output)
-        self.assertFalse((self.root / "approved.private.json").exists())
+        self.assertFalse((self.root / "router-profile-draft.json").exists())
 
     def test_stage_saves_a_plan_and_links_it_from_apply_audit(self):
         code, dry_run_id, output = self.cli("--stage", "--profile", str(self.profile))
