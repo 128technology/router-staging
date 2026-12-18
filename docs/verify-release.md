@@ -4,8 +4,8 @@ Workstation verification is optional. The router checks the SHA-256 checksum aga
 
 Download the archive and checksum from the same GitHub release:
 
-- [Release archive](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz)
-- [SHA-256 checksum](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz.sha256)
+- [Latest Release](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz)
+- [Latest Release SHA-256 checksum](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz.sha256)
 
 Use the browser's **Download** or **Save** option. Do not open, extract, or re-compress the archive before checking it. If the original `.tar.gz` is no longer present, download it again; re-compressing an extracted copy changes its checksum.
 

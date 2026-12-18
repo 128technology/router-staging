@@ -165,6 +165,19 @@ class InventoryTest(unittest.TestCase):
                     staging.match_profile(profile, facts)
                 container[name] = facts[key]
 
+    def test_secure_communication_keepalives_validate_and_plan(self):
+        keepalives = dict.fromkeys(staging.KEEPALIVE_KEYS, 5)
+        profile = {"schema": 1, "hardware": {"memory_mib": {"min": 1, "max": 2}},
+                   "overrides": {"secureCommunication": keepalives}}
+        staging.validate_profile(profile)
+        source = json.dumps({"secureCommunication": {"interNodeKeepAliveInterval": 5}}).encode()
+        updated, changes = staging.plan_edit(source, profile["overrides"])
+        self.assertEqual(json.loads(updated)["secureCommunication"], keepalives)
+        self.assertEqual(len(changes), len(keepalives) - 1)
+        for bad in ({"unknownKeepAlive": 5}, {"interNodeKeepAliveInterval": 0}):
+            with self.subTest(bad=bad), self.assertRaises(staging.StagingError):
+                staging.validate_profile(dict(profile, overrides={"secureCommunication": bad}))
+
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0,
                      "transaction tests require root on isolated Linux")

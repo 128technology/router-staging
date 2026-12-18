@@ -14,6 +14,16 @@
       "flowTableSize": 20000,
       "sessionCacheSize": 1024,
       "sourceLookupTableSize": 256
+    },
+    "secureCommunication": {
+      "conductorSshdClientKeepAliveInterval": 5,
+      "conductorSshdClientKeepAliveMaxAttempt": 4,
+      "interConductorRouterKeepAliveInterval": 5,
+      "interConductorRouterKeepAliveMaxAttempt": 4,
+      "interNodeKeepAliveInterval": 1,
+      "interNodeKeepAliveMaxAttempt": 9,
+      "sshdClientKeepAliveInterval": 1,
+      "sshdClientKeepAliveMaxAttempt": 9
     }
   }
 }

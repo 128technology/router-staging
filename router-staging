@@ -28,7 +28,7 @@ import tempfile
 import uuid
 
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 SSR_VERSION = "7.0.7"
 CONFIG = Path("/etc/128technology/local.init")
 IMAGE = CONFIG.parent / "version-info/SSR-IMG-release"
@@ -45,6 +45,22 @@ TABLE_KEYS = {
     "flowTableSize",
     "sessionCacheSize",
     "sourceLookupTableSize",
+}
+KEEPALIVE_KEYS = {
+    "conductorSshdClientKeepAliveInterval",
+    "conductorSshdClientKeepAliveMaxAttempt",
+    "interConductorRouterKeepAliveInterval",
+    "interConductorRouterKeepAliveMaxAttempt",
+    "interNodeKeepAliveInterval",
+    "interNodeKeepAliveMaxAttempt",
+    "sshdClientKeepAliveInterval",
+    "sshdClientKeepAliveMaxAttempt",
+}
+# Supported override sections: allowed keys and minimum integer value.
+OVERRIDE_SECTIONS = {
+    "init": ({"juteMaxBufferSize"}, 1_000_000),
+    "secureCommunication": (KEEPALIVE_KEYS, 1),
+    "sysLimitsOverride": (TABLE_KEYS, 0),
 }
 DMI_KEYS = ("sys_vendor", "product_name", "board_name")
 PCI_KEYS = ("vendor", "device", "subsystem_vendor", "subsystem_device")
@@ -183,11 +199,10 @@ def validate_profile(profile):
 
     overrides = profile["overrides"]
     require(isinstance(overrides, dict)
-            and overrides.keys() <= {"init", "sysLimitsOverride"},
+            and overrides.keys() <= OVERRIDE_SECTIONS.keys(),
             "profile: unsupported override section")
     for section, values in overrides.items():
-        keys = {"juteMaxBufferSize"} if section == "init" else TABLE_KEYS
-        minimum = 1_000_000 if section == "init" else 0
+        keys, minimum = OVERRIDE_SECTIONS[section]
         require(isinstance(values, dict) and values and values.keys() <= keys,
                 "profile: unsupported or empty override")
         require(all(integer(value, minimum, MAX_INT) for value in values.values()),

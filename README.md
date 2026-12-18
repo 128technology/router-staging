@@ -19,8 +19,8 @@ The script manages the `salt-minion` and `128T` services itself. Dry run reports
 
 On a connected workstation, download the release archive and its SHA-256 checksum:
 
-- [Release archive](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz)
-- [SHA-256 checksum](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz.sha256)
+- [Latest Release](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz)
+- [Latest Release SHA-256 checksum](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz.sha256)
 
 Use the browser's **Download** or **Save** option. Do not open the archive, extract it, or re-compress it. Keep the downloaded file named `router-staging-0.4.0.tar.gz`. This matters on macOS, where a browser or archive utility may automatically expand a downloaded archive, and on Windows, where an archive utility may offer to extract it. If the original `.tar.gz` is no longer present, download it again from the release; re-compressing an extracted copy changes its checksum.
 
@@ -41,52 +41,67 @@ cd router-staging-0.4.0
 
 The checksum is checked again after transfer. If it fails, stop and copy the original archive and checksum again; do not re-compress the archive. The script reports the required and detected Python versions if the installed version is too old. The router needs `/usr/bin/python3` 3.9 or later, RPM, and systemd; the script installs no dependencies and needs no internet connection.
 
-Run the quick-start commands from the extracted directory, keeping the script and `profiles/` together. If you use a custom profile, transfer it too. The script does not check for or install updates.
+Run the commands below from the extracted directory, keeping the script and `profiles/` together. If you use a custom profile, transfer it too. The script does not check for or install updates.
 
 ## Quick start
 
-Run `./router-staging --help` to see what each option does and which ID to use
-for apply or rollback. Help does not require root access.
-
-```sh
-./router-staging --version
-# Optional: inspect hardware and software, including visible memory.
-sudo ./router-staging --inventory
-# The dry run selects the built-in profile that matches this router.
-sudo ./router-staging --dry-run
-# Review the plan and audit. Use the DRY_RUN_ID printed by the tool.
-sudo ./router-staging --apply DRY_RUN_ID
-```
-
-`--version` prints the script version. It works without root, a profile, a Git checkout, or network access.
-
-`--inventory` displays a readable summary of the installed SSR build, hardware, PCI network controllers, and visible memory in MiB. The audit path printed by the command contains the same inventory as structured JSON in the `inventory` event. Inventory does not approve the hardware.
-
-`--create-profile` writes a root-only (`0600`) draft custom profile named `router-profile-draft.json` in the
-current directory. You need it only for hardware the built-in profiles don't cover. It fills in the installed SSR build and the measured visible memory as both the minimum and maximum.
-Use wider memory bounds only after qualifying them on the target hardware. The draft leaves `overrides` empty; add only settings approved for the target hardware. Run the command in a private local directory on a filesystem that supports hard links. It does not read or change `local.init`, stop services, or overwrite an existing file.
-The draft is not approved automatically. Review and qualify it before use, then pass
-it with `--profile router-profile-draft.json` to `--dry-run`, `--apply`, or `--stage`.
-
-`--dry-run` selects and checks the profile and creates a private plan and audit without changing `local.init`. The audit records each built-in profile's match result and the selected profile's name and SHA-256. A successful dry run does not guarantee that a later write operation will succeed.
-
-`--apply` requires a completed dry run. It checks that the profile, hardware, software, script version, and original configuration still match the approved plan before making changes. Use the same `--profile <profile.json>`, or none, as the dry run. If the requested settings are already present, it reports that no router changes are needed.
-
-To run both phases in one command, use `--stage`:
+From the extracted directory, stage the router with one command:
 
 ```sh
 sudo ./router-staging --stage
 ```
 
-This runs the dry run first, then applies its saved plan without pausing for review. A failed dry run prevents apply. Use the separate commands above when you need to review the plan before making changes.
+The script inspects the router, selects the built-in profile that matches its visible memory, and checks that it is safe to proceed. If every check passes, it stops the `salt-minion` and `128T` services and applies the profile's settings to `local.init`. If a dry-run check fails, it stops without changing the router and explains why.
 
-Apply prints an `APPLY_RUN_ID`, separate from the `DRY_RUN_ID` printed by the dry run. In the event you need to revert the applied changes, pass the `APPLY_RUN_ID` to `--rollback` to restore the saved configuration:
+When it finishes, the script prints an `APPLY_RUN_ID` and the path to the run's audit. Keep the ID: you need it to undo the changes. To restore the original configuration before the router is commissioned, run:
 
 ```sh
 sudo ./router-staging --rollback APPLY_RUN_ID
 ```
 
-If the apply made no changes, it creates no backup, and rollback reports that there is nothing to restore.
+If the requested settings were already present, the script makes no changes, and rollback reports that there is nothing to restore.
+
+Run `./router-staging --help` to list every option. Help does not require root access. `./router-staging --version` prints the script version without root, a profile, or network access.
+
+## Step-by-step staging
+
+`--stage` runs a dry run and then applies its plan without pausing. To review each step before changing the router, run the steps separately.
+
+### 1. Inspect the router
+
+```sh
+sudo ./router-staging --inventory
+```
+
+Inventory displays a readable summary of the installed SSR build, hardware, PCI network controllers, and visible memory in MiB. It changes nothing. The audit path printed by the command contains the same inventory as structured JSON in the `inventory` event. Inventory does not approve the hardware.
+
+### 2. Preview the changes
+
+```sh
+sudo ./router-staging --dry-run
+```
+
+The dry run selects and checks the profile, then creates a private plan and audit without changing `local.init`. It reports which services are running and would be stopped, but stops nothing. The audit records each built-in profile's match result and the selected profile's name and SHA-256. The dry run prints a `DRY_RUN_ID` for the next step. A successful dry run does not guarantee that a later write operation will succeed.
+
+### 3. Apply the plan
+
+```sh
+sudo ./router-staging --apply DRY_RUN_ID
+```
+
+Apply requires a completed dry run. Before making changes, it checks that the profile, hardware, software, script version, and original configuration still match the reviewed plan. Use the same `--profile <profile.json>`, or none, as the dry run. If the requested settings are already present, it reports that no router changes are needed.
+
+Apply prints its own `APPLY_RUN_ID`, separate from the `DRY_RUN_ID`. Use the `APPLY_RUN_ID` with `--rollback`, as shown in the [quick start](#quick-start).
+
+### Hardware the built-in profiles don't cover
+
+```sh
+sudo ./router-staging --create-profile
+```
+
+This writes a root-only (`0600`) draft custom profile named `router-profile-draft.json` in the current directory. It fills in the installed SSR build and the measured visible memory as both the minimum and maximum. Use wider memory bounds only after qualifying them on the target hardware. The draft leaves `overrides` empty; add only settings approved for the target hardware. Run the command in a private local directory on a filesystem that supports hard links. It does not read or change `local.init`, stop services, or overwrite an existing file.
+
+The draft is not approved automatically. Review and qualify it before use, then pass it with `--profile router-profile-draft.json` to `--dry-run`, `--apply`, or `--stage`.
 
 ## Profiles
 
@@ -94,10 +109,12 @@ If the apply made no changes, it creates no backup, and rollback reports that th
 
 Without `--profile`, the script reads every `*.json` file in the `profiles` directory next to it and uses the one whose memory range contains the router's visible memory (`MemTotal`, which is somewhat below the installed RAM):
 
-| Profile | Visible memory (MiB) | Overrides |
-| --- | --- | --- |
-| [`8gb`](profiles/8gb.json) | 6144–10239 | `juteMaxBufferSize` and reduced `sysLimitsOverride` table sizes |
-| [`16gb`](profiles/16gb.json) | 10240–20479 | `juteMaxBufferSize` and increased `sysLimitsOverride` table sizes |
+| Profile | Visible memory (MiB) |
+| --- | --- |
+| [`8gb`](profiles/8gb.json) | 6144–10239 |
+| [`16gb`](profiles/16gb.json) | 10240–20479 |
+
+Both profiles set `init.juteMaxBufferSize`, `sysLimitsOverride` table sizes, and `secureCommunication` keepalives.
 
 The script stops without changes if no profile matches, if more than one matches, or if any built-in profile is invalid. Built-in profiles do not pin an exact RPM build, but the script still rejects unsupported SSR releases.
 
@@ -132,12 +149,25 @@ Add one only if you want staging to require that exact value; copy it from the `
       "flowTableSize": 10000,
       "sessionCacheSize": 512,
       "sourceLookupTableSize": 128
+    },
+    "secureCommunication": {
+      "conductorSshdClientKeepAliveInterval": 10,
+      "conductorSshdClientKeepAliveMaxAttempt": 3,
+      "interConductorRouterKeepAliveInterval": 10,
+      "interConductorRouterKeepAliveMaxAttempt": 3,
+      "interNodeKeepAliveInterval": 2,
+      "interNodeKeepAliveMaxAttempt": 5,
+      "sshdClientKeepAliveInterval": 2,
+      "sshdClientKeepAliveMaxAttempt": 5
     }
   }
 }
 ```
 
-The script accepts `init.juteMaxBufferSize` and these settings under `sysLimitsOverride`: `accessPolicyTableSize`, `actionPoolSize`, `fibTableSize`, `flowTableSize`, `sessionCacheSize`, and `sourceLookupTableSize`. Values must be JSON integers.
+The script accepts these settings; values must be JSON integers:
+- `init.juteMaxBufferSize` (at least 1000000).
+- Under `sysLimitsOverride` (0 or more): `accessPolicyTableSize`, `actionPoolSize`, `fibTableSize`, `flowTableSize`, `sessionCacheSize`, and `sourceLookupTableSize`.
+- Under `secureCommunication` (1 or more): `conductorSshdClientKeepAliveInterval`, `conductorSshdClientKeepAliveMaxAttempt`, `interConductorRouterKeepAliveInterval`, `interConductorRouterKeepAliveMaxAttempt`, `interNodeKeepAliveInterval`, `interNodeKeepAliveMaxAttempt`, `sshdClientKeepAliveInterval`, and `sshdClientKeepAliveMaxAttempt`.
 
 List only settings that are approved for this hardware. Omit a setting to leave it unchanged; omission does not remove a value already present. Keep `overrides` empty until measurements show which settings are needed before first contact.
 
