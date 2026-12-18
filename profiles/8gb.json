@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "hardware": {
+    "memory_mib": {"min": 6144, "max": 10239}
+  },
+  "overrides": {
+    "init": {
+      "juteMaxBufferSize": 10485758
+    },
+    "sysLimitsOverride": {
+      "accessPolicyTableSize": 3200,
+      "actionPoolSize": 90000,
+      "fibTableSize": 25000,
+      "flowTableSize": 20000,
+      "sessionCacheSize": 1024,
+      "sourceLookupTableSize": 256
+    }
+  }
+}

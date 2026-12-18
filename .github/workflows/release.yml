@@ -1,0 +1,66 @@
+name: Release
+
+# Pushing a tag such as v0.3.0 tests, builds, signs and publishes that version.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # EL9 ships Python 3.9; test against it so newer syntax cannot slip in.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+
+      - name: Check tag matches embedded version
+        run: |
+          actual="$(./router-staging --version)"
+          expected="router-staging ${GITHUB_REF_NAME#v}"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match '$actual'"
+            exit 1
+          fi
+
+      - name: Run tests as root
+        run: sudo "$(command -v python3)" -m unittest discover -s tests -v
+
+      - name: Import signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "::error::repository secret GPG_PRIVATE_KEY is not set"
+            exit 1
+          fi
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          fingerprint="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+          echo "GPG_FINGERPRINT=$fingerprint" >> "$GITHUB_ENV"
+
+      - name: Build, sign and verify
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          make release SIGN="$GPG_FINGERPRINT"
+          archive="dist/router-staging-${GITHUB_REF_NAME#v}.tar.gz"
+          gpg --batch --verify "$archive.asc" "$archive"
+          (cd dist && sha256sum -c "$(basename "$archive").sha256")
+          gpg --armor --export "$GPG_FINGERPRINT" > dist/router-staging-signing-key.asc
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --title "router-staging $GITHUB_REF_NAME" \
+            --notes "Offline staging tool for SSR 7.0.7. Download the archive, its .sha256 checksum and its .asc signature.
+
+          Signing key fingerprint: \`$GPG_FINGERPRINT\`. Confirm this fingerprint through a trusted channel before trusting router-staging-signing-key.asc."

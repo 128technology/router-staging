@@ -1,6 +1,6 @@
 # Router Staging
 
-`router-staging` prepares a clean SSR 7.0.7 router offline in prepartion for onboarding to either a Mist-managed or conductor-managed environment. It checks the unit against a supplied hardware profile, then applies only the `local.init` overrides listed in that profile. Every produces a full audit of operations and changes can be rolled back before commissioning.
+`router-staging` prepares a clean SSR 7.0.7 router offline in preparation for onboarding to either a Mist-managed or conductor-managed environment. It selects the built-in profile that matches the router's visible memory (8 GB or 16 GB), or uses a custom profile you supply, then applies only the `local.init` overrides listed in that profile. Every run produces a full audit of operations, and changes can be rolled back before commissioning.
 
 The tool does not install or upgrade SSR, set router identity, commission a replacement, or migrate a router to Mist.
 
@@ -9,60 +9,72 @@ The tool does not install or upgrade SSR, set router identity, commission a repl
 You need:
 - The exact SSR 7.0.7 build you plan to deploy. The system must already have `/usr/bin/python3` (3.9 or later), RPM, and systemd. The script installs no dependencies and needs no internet connection.
 - A fresh installation with a product-generated `local.init`.
-- A private JSON profile qualified for that exact build and hardware variant. Qualify port mapping, replacement-unit fencing, and any resource overrides before approving the profile. Do not reuse a profile across memory variants.
+- The complete release archive. The script looks for its built-in profiles in the `profiles` directory next to it. For hardware the built-in profiles don't cover, a private custom profile qualified for that build and hardware variant.
 
 Keep the router isolated from management networks, and don't run other configuration tools while staging. Confirm the router has not been commissioned before running the script. It checks local services and the marker for applied Mist configuration, but does not check Conductor settings or verify network isolation, prior use, or physical port wiring.
 
 The script manages the `salt-minion` and `128T` services itself. Dry run reports which are running and that apply will stop them, but it doesn't stop anything. Apply and rollback stop Salt first, so it can't restart SSR, then stop SSR and confirm both are inactive before touching `local.init`. They only stop services after the profile or rollback transaction checks pass. A service in the `failed` state blocks staging until you check its journal. The services stay stopped afterward. They start again at the next reboot or when you start them through the supported procedure.
 
-<!-- TODO: After the first GitHub upload, link "download the pinned executable" to the versioned release asset. See .github/instructions/release-reminders.instructions.md. -->
-To transfer the tool to an isolated router, download the pinned executable and its detached signature from the project's GitHub release on a connected workstation. Verify the signature with a release key obtained through a trusted channel, then transfer the verified files to the router. If you already have a qualified private profile, transfer it too. The script does not check for or install updates.
+<!-- TODO: After the first GitHub upload, link "download the release archive" to the versioned release asset. See .github/instructions/release-reminders.instructions.md. -->
+On a connected workstation, download the release archive (`router-staging-<version>.tar.gz`) and its `.sha256` checksum and `.asc` signature from the project's GitHub release. Get `router-staging-signing-key.asc` too. Import the key, and confirm its fingerprint matches the one published by your support team through a trusted channel, not only the one on the release page. Then verify the files:
+
+```sh
+gpg --import router-staging-signing-key.asc
+gpg --verify router-staging-<version>.tar.gz.asc router-staging-<version>.tar.gz
+sha256sum -c router-staging-<version>.tar.gz.sha256
+```
+
+Transfer the verified archive to the router and unpack it:
+
+```sh
+tar -xzf router-staging-<version>.tar.gz
+cd router-staging-<version>
+```
+
+Keep the script and its `profiles` directory together. If you use a custom profile, transfer it too. The script does not check for or install updates.
 
 ## Quick start
 
-Run `./router-staging --help` to see what each option does, when a profile is
-required, and which ID to use for apply or rollback. Help does not require
-root access or a profile.
+Run `./router-staging --help` to see what each option does and which ID to use
+for apply or rollback. Help does not require root access.
 
 ```sh
 ./router-staging --version
-# Optional: inspect hardware and software without writing a profile.
+# Optional: inspect hardware and software, including visible memory.
 sudo ./router-staging --inventory
-# If you don't already have a qualified profile, create one in a private local directory.
-sudo ./router-staging --create-profile
-sudoedit approved.private.json
-# Review and qualify the profile before using it.
-sudo ./router-staging --dry-run --profile approved.private.json
+# The dry run selects the built-in profile that matches this router.
+sudo ./router-staging --dry-run
 # Review the plan and audit. Use the DRY_RUN_ID printed by the tool.
-sudo ./router-staging --apply DRY_RUN_ID --profile approved.private.json
+sudo ./router-staging --apply DRY_RUN_ID
 ```
 
 `--version` prints the script version. It works without root, a profile, a Git checkout, or network access.
 
-`--inventory` reports the hardware and software details needed to qualify a profile. It does not approve the hardware.
+`--inventory` reports the hardware and software details, including visible memory. It does not approve the hardware.
 
-`--create-profile` writes a root-only (`0600`) draft named `approved.private.json` in the
-current directory. It fills in the installed SSR build, image marker, DMI and PCI
-network identifiers, and the measured visible memory as both the minimum and maximum.
+`--create-profile` writes a root-only (`0600`) draft custom profile named `approved.private.json` in the
+current directory. You need it only for hardware the built-in profiles don't cover. It fills in the installed SSR build and the measured visible memory
+as both the minimum and maximum.
 Use wider memory bounds only after qualifying them on the target hardware. The draft
 leaves `overrides` empty; add only settings approved for the target hardware. Run
 the command in a private local directory on a filesystem that supports hard links.
 It does not read or change `local.init`, stop services, or overwrite an existing file.
-Despite the filename, the draft is not approved automatically.
+Despite the filename, the draft is not approved automatically. Pass it with
+`--profile approved.private.json` to `--dry-run`, `--apply`, or `--stage`.
 
-`--dry-run` checks the profile and creates a private plan and audit without changing router configuration. A successful dry run does not guarantee that a later write or online operation will succeed.
+`--dry-run` selects and checks the profile and creates a private plan and audit without changing router configuration. The audit records each built-in profile's match result and the selected profile's name and SHA-256. A successful dry run does not guarantee that a later write or online operation will succeed.
 
-`--apply` requires a completed dry run. It checks that the profile, hardware, software, script version, and original configuration still match the approved plan before making changes. If the requested settings are already present, it reports that no router changes are needed.
+`--apply` requires a completed dry run. It checks that the profile, hardware, software, script version, and original configuration still match the approved plan before making changes. Use the same `--profile` option, or none, as the dry run. If the requested settings are already present, it reports that no router changes are needed.
 
 To run both phases in one command, use `--stage`:
 
 ```sh
-sudo ./router-staging --stage --profile approved.private.json
+sudo ./router-staging --stage
 ```
 
 This runs the dry run first, then applies its saved plan without pausing for review. A failed dry run prevents apply. Use the separate commands above when you need to review the plan before making changes.
 
-Apply prints an `APPLY_RUN_ID`, separate from the `DRY_RUN_ID` printed by the dry run. Before executing, pass the `APPLY_RUN_ID` to `--rollback` to restore the saved configuration:
+Apply prints an `APPLY_RUN_ID`, separate from the `DRY_RUN_ID` printed by the dry run. Before commissioning, pass the `APPLY_RUN_ID` to `--rollback` to restore the saved configuration:
 
 ```sh
 sudo ./router-staging --rollback APPLY_RUN_ID
@@ -74,36 +86,42 @@ If staging is interrupted, keep the router isolated and use the `APPLY_RUN_ID` s
 
 Rollback won't overwrite a configuration that matches neither saved snapshot. It also stops if a service fails to stop or Mist configuration has been applied. Use rollback only before commissioning. If rollback stops, keep the router isolated and ask your support team to review the private audit. Don't delete the pending record or overwrite the configuration as part of routine staging.
 
-## Private profile format
+## Profiles
 
-The profile is the per-hardware file supplied with `--profile`. This example shows every supported override using synthetic values, **not recommended settings**. Replace the build, image marker, DMI identifiers, PCI inventory, and memory range with values qualified for your hardware. Do not apply this example as-is.
+### Built-in profiles
 
-Set `image_release` to `null` for a qualified package-based install. For an image install, use the exact marker reported by `--inventory`.
+Without `--profile`, the script reads every `*.json` file in the `profiles` directory next to it and uses the one whose memory range contains the router's visible memory (`MemTotal`, which is somewhat below the installed RAM):
 
-Some VMs do not expose a DMI board name. If `--inventory` reports `"board_name": null`,
-use that value in the profile for the qualified VM. It matches only an absent or blank
-board name, not a reported name. The vendor, product name, valid system UUID, and PCI
-network inventory are still required.
+| Profile | Visible memory (MiB) | Overrides |
+| --- | --- | --- |
+| [`8gb`](profiles/8gb.json) | 6144–10239 | `juteMaxBufferSize` and reduced `sysLimitsOverride` table sizes |
+| [`16gb`](profiles/16gb.json) | 10240–20479 | `juteMaxBufferSize` only |
+
+The script stops without changes if no profile matches, if more than one matches, or if any built-in profile is invalid. Built-in profiles leave out `rpm_build`, so they work with any SSR 7.0.7 build; the script still refuses other SSR versions.
+
+The values come from production 8 GB and 16 GB store routers running SSR 7.0.7. Both lower `juteMaxBufferSize` from the product default of `83886064`. The 8 GB profile also reduces the forwarding table sizes to fit the smaller memory. The profiles deliberately leave other `local.init` settings in those routers alone:
+- Hugepages (`memdomains`, `platformApplications`) are sized automatically by SSR.
+- The forwarding core count (`cpuProperties.cores`) comes from router configuration.
+- The `secureCommunication` keepalive values equal the product defaults.
+
+### Custom profile format
+
+A custom profile, supplied with `--profile`, replaces built-in selection. Only `schema`, `hardware.memory_mib`, and `overrides` are required. This example shows every supported override using synthetic values, **not recommended settings**. Replace the memory range with values qualified for your hardware. Do not apply this example as-is.
+
+`rpm_build`, `image_release`, `hardware.dmi`, and `hardware.pci_network` are optional.
+Add one only if you want staging to require that exact value; copy it from `--inventory`.
+`--create-profile` includes `rpm_build` and leaves the others out. When present:
+- `rpm_build` must equal the installed SSR RPM version-release.arch.
+- `image_release` must equal the installed image marker. Use `null` to require a
+  package-based install with no marker.
+- `dmi` must match the vendor, product name, and board name. Some VMs do not expose
+  a board name; if `--inventory` reports `"board_name": null`, use that value.
+- `pci_network` must list every detected network controller, including PCI addresses.
 
 ```json
 {
   "schema": 1,
-  "rpm_build": "7.0.7-example.el9.x86_64",
-  "image_release": "example-ssr-image",
   "hardware": {
-    "dmi": {
-      "sys_vendor": "Example Vendor",
-      "product_name": "Example Router",
-      "board_name": "Example Board"
-    },
-    "pci_network": {
-      "0000:01:00.0": {
-        "vendor": "0x1234",
-        "device": "0x5678",
-        "subsystem_vendor": "0x1234",
-        "subsystem_device": "0x0001"
-      }
-    },
     "memory_mib": {"min": 7000, "max": 7600}
   },
   "overrides": {
@@ -124,7 +142,7 @@ network inventory are still required.
 
 The script accepts `init.juteMaxBufferSize` and these settings under `sysLimitsOverride`: `accessPolicyTableSize`, `actionPoolSize`, `fibTableSize`, `flowTableSize`, `sessionCacheSize`, and `sourceLookupTableSize`. Values must be JSON integers.
 
-List only settings that are approved for this hardware. Omit a setting to leave it unchanged; omission does not remove a value already present. Keep `overrides` empty until measurements show which settings are needed before first contact. The script does not choose settings based on memory size.
+List only settings that are approved for this hardware. Omit a setting to leave it unchanged; omission does not remove a value already present. Keep `overrides` empty until measurements show which settings are needed before first contact.
 
 ## Audit and release checks
 
@@ -143,9 +161,33 @@ Before shipping, verify router identity, Conductor contact and configuration syn
 
 ## Contributing and releasing
 
-Run `python3 -m unittest discover -s tests -v` as root on Linux in an isolated test environment. Follow the [versioning instructions](.github/instructions/versioning.instructions.md) before pushing. Use synthetic fixtures only.
+Run `make test` (`python3 -m unittest discover -s tests -v`) as root on Linux in an isolated test environment. Follow the [versioning instructions](.github/instructions/versioning.instructions.md) before pushing. Use synthetic fixtures only.
 
-Before publishing, check the release package and reachable Git history for private deployment information. Test the exact signed artifact offline on every supported hardware and software combination, including repeat runs, interrupted-write recovery, and audit-write failures. Publish the detached signature alongside the artifact.
+Run `make release SIGN=<gpg-key-id>` to build `dist/router-staging-<version>.tar.gz`, its `.sha256` checksum, and its detached `.asc` signature locally. Omit `SIGN` for an unsigned build. The archive contains the script, `profiles/`, `README.md`, and `LICENSE`, with fixed ownership, modes, and timestamps, so the same commit always produces the same checksum.
+
+### Publishing a release
+
+The [release workflow](.github/workflows/release.yml) publishes GitHub releases. It needs two repository secrets, set once by a maintainer:
+- `GPG_PRIVATE_KEY`: the ASCII-armored private signing key (`gpg --armor --export-secret-keys <key-id>`).
+- `GPG_PASSPHRASE`: the key's passphrase.
+
+Publish the key's fingerprint through a channel your customers already trust.
+
+To publish, push the version bump to `main`, then push a tag that matches the embedded version:
+
+```sh
+git tag v<version>
+git push origin v<version>
+```
+
+The workflow runs these steps, and stops at the first failure without publishing:
+1. Check that the tag matches `router-staging --version`.
+2. Run the tests as root with Python 3.9.
+3. Build and sign the archive.
+4. Verify the signature and checksum.
+5. Create the release with the archive, `.sha256`, `.asc`, and `router-staging-signing-key.asc`.
+
+Before publishing, check the release package and reachable Git history for private deployment information. Test the exact signed artifact offline on every supported hardware and software combination, including repeat runs, interrupted-write recovery, and audit-write failures.
 
 ## License
 

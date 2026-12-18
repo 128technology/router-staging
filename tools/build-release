@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Build the release archive: router-staging, built-in profiles, README and LICENSE."""
+
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "router-staging"
+
+
+def version():
+    match = re.search(r'^VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"$', SCRIPT.read_text(), re.MULTILINE)
+    if match is None:
+        sys.exit("cannot find VERSION in " + str(SCRIPT))
+    return match[1]
+
+
+def members():
+    profiles = sorted((ROOT / "profiles").glob("*.json"))
+    if not profiles:
+        sys.exit("no profiles found in " + str(ROOT / "profiles"))
+    for path in profiles:
+        json.loads(path.read_text())
+    yield SCRIPT, "router-staging", 0o755
+    for path in profiles:
+        yield path, "profiles/" + path.name, 0o644
+    for name in ("README.md", "LICENSE"):
+        yield ROOT / name, name, 0o644
+
+
+def build(output):
+    prefix = "router-staging-" + version()
+    archive = output / (prefix + ".tar.gz")
+    output.mkdir(parents=True, exist_ok=True)
+    buffer = io.BytesIO()
+    # Fixed owner, mode and time make the archive reproducible from the same commit.
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for directory in (prefix, prefix + "/profiles"):
+            info = tarfile.TarInfo(directory)
+            info.type, info.mode = tarfile.DIRTYPE, 0o755
+            tar.addfile(info)
+        for path, name, mode in members():
+            data = path.read_bytes()
+            info = tarfile.TarInfo(prefix + "/" + name)
+            info.size, info.mode = len(data), mode
+            tar.addfile(info, io.BytesIO(data))
+    with archive.open("wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as stream:
+        stream.write(buffer.getvalue())
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    checksum = archive.with_name(archive.name + ".sha256")
+    checksum.write_text("{}  {}\n".format(digest, archive.name))
+    return archive, checksum
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=ROOT / "dist",
+                        help="directory for the archive and checksum (default: dist)")
+    parser.add_argument("--sign", metavar="KEY_ID",
+                        help="also write an ASCII-armored GPG detached signature with this key")
+    args = parser.parse_args()
+    archive, checksum = build(args.output)
+    print("Built " + str(archive))
+    print("Checksum " + str(checksum))
+    if args.sign:
+        # CI supplies the key passphrase through the environment, never on the command line.
+        passphrase = os.environ.get("GPG_PASSPHRASE")
+        extra = ["--pinentry-mode", "loopback", "--passphrase-fd", "0"] if passphrase else []
+        subprocess.run(["gpg", "--batch", "--yes", "--local-user", args.sign, *extra,
+                        "--armor", "--detach-sign", str(archive)],
+                       input=passphrase.encode() if passphrase else None, check=True)
+        print("Signature " + str(archive) + ".asc")
+
+
+if __name__ == "__main__":
+    main()

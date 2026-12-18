@@ -20,12 +20,13 @@ import tempfile
 import uuid
 
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SSR_VERSION = "7.0.7"
 CONFIG = Path("/etc/128technology/local.init")
 IMAGE = CONFIG.parent / "version-info/SSR-IMG-release"
 MIST_APPLIED = Path("/var/lib/128T-mist-agent/config-applied")
 STATE = Path("/var/lib/router-staging")
+PROFILES = Path(__file__).resolve().parent / "profiles"
 DMI = Path("/sys/class/dmi/id")
 PCI = Path("/sys/bus/pci/devices")
 MEMINFO = Path("/proc/meminfo")
@@ -108,8 +109,8 @@ def strict_json(data, label):
     return result
 
 
-def object_fields(value, keys, label):
-    require(isinstance(value, dict) and value.keys() == set(keys),
+def object_fields(value, keys, label, optional=()):
+    require(isinstance(value, dict) and set(keys) <= value.keys() <= set(keys) | set(optional),
             "{}: missing or unsupported fields".format(label))
 
 
@@ -147,20 +148,24 @@ def load_profile(path):
 
 
 def validate_profile(profile):
-    object_fields(profile, ("schema", "rpm_build", "image_release", "hardware", "overrides"),
-                  "profile")
+    # Optional fields are checked against the router only when the profile lists them.
+    object_fields(profile, ("schema", "hardware", "overrides"), "profile",
+                  optional=("rpm_build", "image_release"))
     require(type(profile["schema"]) is int and profile["schema"] == 1,
             "profile: expected schema 1")
-    require(identifier(profile["rpm_build"], r"7\.0\.7-[0-9A-Za-z._+-]{1,160}"),
+    require("rpm_build" not in profile
+            or identifier(profile["rpm_build"], r"7\.0\.7-[0-9A-Za-z._+-]{1,160}"),
             "profile: expected exact 7.0.7 RPM version-release.arch")
-    require(valid_release(profile["image_release"]),
+    require(valid_release(profile.get("image_release")),
             "profile: invalid image release (null means package-based install)")
     hw = profile["hardware"]
-    object_fields(hw, ("dmi", "pci_network", "memory_mib"), "hardware")
-    object_fields(hw["dmi"], DMI_KEYS, "DMI")
-    require(valid_dmi(hw["dmi"]), "profile: invalid DMI identifier")
-    network = hw["pci_network"]
-    require(isinstance(network, dict) and network, "profile: missing PCI network inventory")
+    object_fields(hw, ("memory_mib",), "hardware", optional=("dmi", "pci_network"))
+    if "dmi" in hw:
+        object_fields(hw["dmi"], DMI_KEYS, "DMI")
+        require(valid_dmi(hw["dmi"]), "profile: invalid DMI identifier")
+    network = hw.get("pci_network", {})
+    require(isinstance(network, dict) and (network or "pci_network" not in hw),
+            "profile: pci_network must list devices; omit it to skip the NIC check")
     for address, device in network.items():
         require(identifier(address, r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]"),
                 "profile: invalid PCI address")
@@ -245,7 +250,6 @@ def inventory(report):
         device.name: {key: text(device / key) for key in PCI_KEYS}
         for device in sorted(PCI.iterdir()) if text(device / "class").startswith("0x02")
     }
-    require(network, "no PCI network controllers detected")
     mem = re.search(r"^MemTotal:[ \t]+([0-9]+) kB$", text(MEMINFO), re.MULTILINE)
     require(mem is not None, "unable to read visible system memory")
     result = {
@@ -257,16 +261,64 @@ def inventory(report):
     return result
 
 
-def match_profile(profile, facts):
-    require(facts["rpm_build"].split("-", 1)[0] == SSR_VERSION,
-            "only SSR 7.0.7 is supported")
+def profile_mismatch(profile, facts):
     for key in ("rpm_build", "image_release"):
-        require(profile[key] == facts[key], "installed {} does not match approved profile".format(key))
+        if key in profile and profile[key] != facts[key]:
+            return "installed {} does not match approved profile".format(key)
     hw = profile["hardware"]
     for key in ("dmi", "pci_network"):
-        require(hw[key] == facts[key], "{} does not match approved hardware".format(key))
-    require(hw["memory_mib"]["min"] <= facts["memory_mib"] <= hw["memory_mib"]["max"],
-            "visible memory is outside the approved hardware range")
+        if key in hw and hw[key] != facts[key]:
+            return "{} does not match approved hardware".format(key)
+    memory = hw["memory_mib"]
+    if not memory["min"] <= facts["memory_mib"] <= memory["max"]:
+        return "visible memory {} MiB is outside the approved range {}-{} MiB".format(
+            facts["memory_mib"], memory["min"], memory["max"])
+    return None
+
+
+def require_supported_build(facts):
+    require(facts["rpm_build"].split("-", 1)[0] == SSR_VERSION,
+            "only SSR 7.0.7 is supported")
+
+
+def match_profile(profile, facts):
+    require_supported_build(facts)
+    reason = profile_mismatch(profile, facts)
+    require(reason is None, reason)
+
+
+def select_profile(path, facts, report):
+    """Load the --profile file, or the one built-in profile that matches this router."""
+    require_supported_build(facts)
+    if path is not None:
+        profile, digest = load_profile(path)
+        match_profile(profile, facts)
+        source = "custom"
+    else:
+        try:
+            paths = sorted(PROFILES.glob("*.json"))
+        except OSError as error:
+            raise StagingError("cannot read built-in profiles in {}: {}"
+                               .format(PROFILES, error)) from error
+        require(paths, "no built-in profiles found in {}; extract the complete release "
+                       "archive or pass --profile".format(PROFILES))
+        matches, results = [], {}
+        for candidate in paths:
+            try:
+                profile, digest = load_profile(candidate)
+            except FAILURES as error:
+                raise StagingError("built-in profile {}: {}".format(candidate.name, error)) from error
+            results[candidate.stem] = profile_mismatch(profile, facts) or "matches"
+            if results[candidate.stem] == "matches":
+                matches.append(("built-in " + candidate.stem, profile, digest))
+        report.info("profile_candidates", directory=str(PROFILES), results=results)
+        require(matches, "no built-in profile matches this router; pass --profile with a "
+                         "qualified custom profile")
+        require(len(matches) == 1, "built-in profiles overlap: " + ", ".join(
+            name for name, _, _ in matches))
+        source, profile, digest = matches[0]
+    report.info("profile_selected", profile=source, profile_sha256=digest)
+    return profile, digest, source
 
 
 def service_states(report):
@@ -616,14 +668,13 @@ def recover(run_id, facts):
 
 
 def stage_plan(profile_path, facts, report):
-    profile, digest = load_profile(profile_path)
-    match_profile(profile, facts)
+    profile, digest, source = select_profile(profile_path, facts, report)
     original = take_snapshot(CONFIG)
     updated, changes = plan_edit(original.data, profile["overrides"])
     plan = {
-        "script_version": VERSION, "profile_sha256": digest, "device": facts,
-        "before": original.fingerprint(), "after": original.fingerprint(updated),
-        "changes": changes,
+        "script_version": VERSION, "profile": source, "profile_sha256": digest,
+        "device": facts, "before": original.fingerprint(),
+        "after": original.fingerprint(updated), "changes": changes,
     }
     report.info("plan", profile_sha256=digest, changes=changes,
                 result="changes proposed" if changes else "no changes needed")
@@ -647,10 +698,7 @@ def create_profile(facts, report):
     profile = {
         "schema": 1,
         "rpm_build": facts["rpm_build"],
-        "image_release": facts["image_release"],
         "hardware": {
-            "dmi": facts["dmi"],
-            "pci_network": facts["pci_network"],
             "memory_mib": {"min": facts["memory_mib"], "max": facts["memory_mib"]},
         },
         "overrides": {},
@@ -830,16 +878,17 @@ def main(argv=None):
                       help="use the ID printed by apply or stage to restore the saved configuration "
                            "on an isolated, uncommissioned router")
     parser.add_argument("--profile", metavar="PATH", type=Path,
-                        help="path to the private, approved hardware profile JSON; required with "
-                             "--dry-run, --apply, and --stage; not accepted in other modes")
+                        help="use this custom hardware profile JSON instead of selecting a "
+                             "built-in profile by visible memory; accepted only with "
+                             "--dry-run, --apply, and --stage")
     args = parser.parse_args(argv)
     for label, value in (("DRY_RUN_ID", args.apply), ("APPLY_RUN_ID", args.rollback)):
         if value is not None and not identifier(value, RUN_ID_PATTERN):
             parser.error("{} must contain 32 lowercase hexadecimal characters".format(label))
     mode = next(name for name in ("inventory", "create-profile", "dry-run", "apply", "stage",
                                   "rollback") if getattr(args, name.replace("-", "_")))
-    if bool(args.profile) != (mode in ("dry-run", "stage", "apply")):
-        parser.error("--profile is required only with --dry-run, --stage or --apply")
+    if args.profile and mode not in ("dry-run", "stage", "apply"):
+        parser.error("--profile is accepted only with --dry-run, --stage or --apply")
     target = args.apply or args.rollback
 
     if mode == "stage":

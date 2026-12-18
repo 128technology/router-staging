@@ -36,8 +36,8 @@ class CliInformationTest(unittest.TestCase):
             "--apply DRY_RUN_ID use the ID printed by a successful dry run",
             "--stage run a dry run and, if it passes, apply its plan",
             "--rollback APPLY_RUN_ID use the ID printed by apply or stage",
-            "--profile PATH path to the private, approved hardware profile JSON; "
-            "required with --dry-run, --apply, and --stage",
+            "--profile PATH use this custom hardware profile JSON instead of selecting a "
+            "built-in profile by visible memory",
         ):
             with self.subTest(detail=detail):
                 self.assertIn(detail, help_text)
@@ -93,9 +93,83 @@ class InventoryTest(unittest.TestCase):
                 with self.assertRaisesRegex(staging.StagingError, "dmi does not match"):
                     staging.match_profile(profile, staging.inventory(staging.QUIET))
 
+    def test_optional_identity_fields_are_checked_only_when_listed(self):
+        nic = {"0000:01:00.0": dict.fromkeys(staging.PCI_KEYS, "0x1234")}
+        facts = {
+            "rpm_build": "7.0.7-example.el9.x86_64", "image_release": "example-image",
+            "dmi": dict.fromkeys(staging.DMI_KEYS, "Example"),
+            "pci_network": nic, "memory_mib": 8000,
+        }
+        profile = {
+            "schema": 1, "rpm_build": facts["rpm_build"],
+            "hardware": {"memory_mib": {"min": 7000, "max": 9000}},
+            "overrides": {},
+        }
+        staging.validate_profile(profile)
+        staging.match_profile(profile, dict(facts, pci_network={}))
+
+        profile["hardware"]["pci_network"] = {}
+        with self.assertRaisesRegex(staging.StagingError, "omit it to skip"):
+            staging.validate_profile(profile)
+        del profile["hardware"]["pci_network"]
+        for key, listed, mismatch in (
+                ("image_release", (profile, "image_release"), None),
+                ("dmi", (profile["hardware"], "dmi"), dict(facts["dmi"], board_name="Other")),
+                ("pci_network", (profile["hardware"], "pci_network"),
+                 {"0000:02:00.0": nic["0000:01:00.0"]})):
+            with self.subTest(field=key):
+                container, name = listed
+                container[name] = facts[key]
+                staging.validate_profile(profile)
+                staging.match_profile(profile, facts)
+                container[name] = mismatch
+                staging.validate_profile(profile)
+                with self.assertRaisesRegex(staging.StagingError, key + " does not match"):
+                    staging.match_profile(profile, facts)
+                container[name] = facts[key]
+
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0,
                      "transaction tests require root on isolated Linux")
+class BuiltInProfileTest(unittest.TestCase):
+    facts = {"rpm_build": "7.0.7-example.el9.x86_64", "image_release": None,
+             "dmi": dict.fromkeys(staging.DMI_KEYS, "Example"), "pci_network": {}}
+
+    def select(self, memory, path=None):
+        return staging.select_profile(path, dict(self.facts, memory_mib=memory), staging.QUIET)
+
+    def test_shipped_profiles_select_by_visible_memory(self):
+        for memory, expected in ((6144, "8gb"), (7579, "8gb"), (10239, "8gb"),
+                                 (10240, "16gb"), (15800, "16gb"), (20479, "16gb")):
+            with self.subTest(memory=memory):
+                profile, _, source = self.select(memory)
+                self.assertEqual(source, "built-in " + expected)
+                self.assertEqual(profile["overrides"]["init"]["juteMaxBufferSize"], 10485758)
+        for memory in (4096, 20480):
+            with self.subTest(memory=memory), self.assertRaisesRegex(
+                    staging.StagingError, "no built-in profile matches"):
+                self.select(memory)
+
+    def test_custom_profile_replaces_selection_and_bad_directories_fail_clearly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            custom = root / "custom.json"
+            custom.write_text(json.dumps({"schema": 1, "overrides": {},
+                                          "hardware": {"memory_mib": {"min": 1, "max": 9000}}}))
+            self.assertEqual(self.select(7579, custom)[2], "custom")
+            with patch.object(staging, "PROFILES", root / "missing"), \
+                    self.assertRaisesRegex(staging.StagingError, "no built-in profiles found"):
+                self.select(7579)
+            (root / "a.json").write_bytes(custom.read_bytes())
+            with patch.object(staging, "PROFILES", root), \
+                    self.assertRaisesRegex(staging.StagingError, "overlap: built-in a, built-in custom"):
+                self.select(7579)
+            (root / "b.json").write_text("{}")
+            with patch.object(staging, "PROFILES", root), \
+                    self.assertRaisesRegex(staging.StagingError, "built-in profile b.json:"):
+                self.select(7579)
+
+
 class TransactionTest(unittest.TestCase):
     def set_init_acl(self, path, writer_gid):
         acl = struct.pack("<I", 2) + b"".join(
@@ -216,10 +290,7 @@ class TransactionTest(unittest.TestCase):
         self.assertEqual(profile, {
             "schema": 1,
             "rpm_build": self.facts["rpm_build"],
-            "image_release": "example-ssr-image",
             "hardware": {
-                "dmi": self.facts["dmi"],
-                "pci_network": self.ports,
                 "memory_mib": {"min": 7200, "max": 7200},
             },
             "overrides": {},
@@ -273,6 +344,23 @@ class TransactionTest(unittest.TestCase):
                             for event in self.events(apply_run_id)))
         self.assertEqual(json.loads(self.config.read_bytes())["init"]["juteMaxBufferSize"],
                          4_000_000)
+
+    def test_stage_without_profile_uses_matching_built_in_and_audits_it(self):
+        built_in = self.root / "profiles"
+        built_in.mkdir()
+        (built_in / "lab.json").write_bytes(self.profile.read_bytes())
+        with patch.object(staging, "PROFILES", built_in):
+            code, dry_run_id, output = self.cli("--stage")
+        self.assertEqual(code, 0, output)
+        self.assertIn('profile_selected: {"profile": "built-in lab"', output)
+        selected, = [event for event in self.events(dry_run_id)
+                     if event["event"] == "profile_selected"]
+        self.assertEqual(selected["profile_sha256"], staging.sha256(self.profile.read_bytes()))
+        self.assertEqual(json.loads(self.config.read_bytes())["init"]["juteMaxBufferSize"],
+                         4_000_000)
+        with self.assertRaises(SystemExit) as error, contextlib.redirect_stderr(io.StringIO()):
+            staging.main(["--inventory", "--profile", str(self.profile)])
+        self.assertEqual(error.exception.code, 2)
 
     def test_combined_mode_stops_on_failed_dry_run_and_apply_requires_id(self):
         self.payload["overrides"]["init"]["id"] = "invalid"
