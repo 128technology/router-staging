@@ -1,5 +1,14 @@
 #!/usr/bin/python3 -I
 
+import sys
+
+if sys.version_info < (3, 9):
+    raise SystemExit(
+        "router-staging requires Python 3.9 or later (found {})".format(
+            sys.version.split()[0]
+        )
+    )
+
 import argparse
 import contextlib
 from dataclasses import dataclass
@@ -15,12 +24,11 @@ import re
 import stat
 import struct
 import subprocess
-import sys
 import tempfile
 import uuid
 
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 SSR_VERSION = "7.0.7"
 CONFIG = Path("/etc/128technology/local.init")
 IMAGE = CONFIG.parent / "version-info/SSR-IMG-release"

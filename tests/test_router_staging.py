@@ -1,3 +1,4 @@
+import builtins
 import contextlib
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -46,6 +47,26 @@ class CliInformationTest(unittest.TestCase):
         result = subprocess.run([str(SCRIPT), "--version"], capture_output=True, check=True)
         self.assertRegex(result.stdout, rb"\Arouter-staging [0-9]+\.[0-9]+\.[0-9]+\n\Z")
         self.assertEqual(result.stderr, b"")
+
+    def test_unsupported_python_reports_version_before_importing_dataclasses(self):
+        source = SCRIPT.read_text()
+        original_import = builtins.__import__
+
+        def import_without_dataclasses(name, *args, **kwargs):
+            if name == "dataclasses":
+                raise ModuleNotFoundError("No module named 'dataclasses'")
+            return original_import(name, *args, **kwargs)
+
+        with patch.object(sys, "version_info", (3, 8, 0)), \
+                patch("builtins.__import__", side_effect=import_without_dataclasses):
+            with self.assertRaises(SystemExit) as error:
+                exec(compile(source, str(SCRIPT), "exec"), {"__file__": str(SCRIPT)})
+        self.assertEqual(
+            str(error.exception),
+            "router-staging requires Python 3.9 or later (found {})".format(
+                sys.version.split()[0]
+            ),
+        )
 
 
 class InventoryTest(unittest.TestCase):
