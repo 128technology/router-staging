@@ -19,10 +19,10 @@ The script manages the `salt-minion` and `128T` services itself. Dry run reports
 
 On a connected workstation, download the release archive and its SHA-256 checksum:
 
-- [Release archive](https://github.com/128technology/router-staging/releases/download/v0.3.1/router-staging-0.3.1.tar.gz)
-- [SHA-256 checksum](https://github.com/128technology/router-staging/releases/download/v0.3.1/router-staging-0.3.1.tar.gz.sha256)
+- [Release archive](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz)
+- [SHA-256 checksum](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz.sha256)
 
-Use the browser's **Download** or **Save** option. Do not open the archive, extract it, or re-compress it. Keep the downloaded file named `router-staging-0.3.1.tar.gz`. This matters on macOS, where a browser or archive utility may automatically expand a downloaded archive, and on Windows, where an archive utility may offer to extract it. If the original `.tar.gz` is no longer present, download it again from the release; re-compressing an extracted copy changes its checksum.
+Use the browser's **Download** or **Save** option. Do not open the archive, extract it, or re-compress it. Keep the downloaded file named `router-staging-0.4.0.tar.gz`. This matters on macOS, where a browser or archive utility may automatically expand a downloaded archive, and on Windows, where an archive utility may offer to extract it. If the original `.tar.gz` is no longer present, download it again from the release; re-compressing an extracted copy changes its checksum.
 
 For another version, download the archive and checksum from the same release's **Assets** list on the [GitHub Releases page](https://github.com/128technology/router-staging/releases). Do not use the automatically generated **Source code** archive. Keep the version number and filenames consistent in the commands below.
 
@@ -33,20 +33,20 @@ This check detects an incomplete or altered transfer. By itself, a checksum down
 On Linux, from the directory containing both downloaded files, run:
 
 ```sh
-sha256sum -c router-staging-0.3.1.tar.gz.sha256
+sha256sum -c router-staging-0.4.0.tar.gz.sha256
 ```
 
 On macOS, use:
 
 ```sh
-shasum -a 256 -c router-staging-0.3.1.tar.gz.sha256
+shasum -a 256 -c router-staging-0.4.0.tar.gz.sha256
 ```
 
 On Windows, open PowerShell in the download directory and run:
 
 ```powershell
-$expected = ((Get-Content -Raw .\router-staging-0.3.1.tar.gz.sha256).Trim() -split '\s+')[0]
-$actual = (Get-FileHash .\router-staging-0.3.1.tar.gz -Algorithm SHA256).Hash
+$expected = ((Get-Content -Raw .\router-staging-0.4.0.tar.gz.sha256).Trim() -split '\s+')[0]
+$actual = (Get-FileHash .\router-staging-0.4.0.tar.gz -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw "SHA-256 mismatch; stop and download both files again." }
 "SHA-256 verified"
 ```
@@ -57,8 +57,8 @@ GPG verification confirms that the archive was signed by the holder of the relea
 
 Download these two additional assets from the same release:
 
-- [Detached signature](https://github.com/128technology/router-staging/releases/download/v0.3.1/router-staging-0.3.1.tar.gz.asc)
-- [Public signing key](https://github.com/128technology/router-staging/releases/download/v0.3.1/router-staging-signing-key.asc)
+- [Detached signature](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz.asc)
+- [Public signing key](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-signing-key.asc)
 
 From the directory containing the downloaded files, inspect the key and verify the signature:
 
@@ -71,7 +71,7 @@ Confirm the displayed full fingerprint with your support contact or another trus
 ```sh
 gpg --dearmor --output router-staging-release.gpg router-staging-signing-key.asc &&
   gpgv --keyring "$PWD/router-staging-release.gpg" \
-    router-staging-0.3.1.tar.gz.asc router-staging-0.3.1.tar.gz
+    router-staging-0.4.0.tar.gz.asc router-staging-0.4.0.tar.gz
 ```
 
 Stop if the fingerprint differs or signature verification fails. Do not extract or run an unverified archive when your site's policy requires GPG verification.
@@ -82,10 +82,10 @@ Using approved media, copy the original archive and its checksum into your route
 
 ```sh
 cd "$HOME" &&
-sha256sum -c router-staging-0.3.1.tar.gz.sha256 &&
+sha256sum -c router-staging-0.4.0.tar.gz.sha256 &&
 workdir=$(mktemp -d "$HOME/router-staging-work.XXXXXXXX") &&
-tar -xzf router-staging-0.3.1.tar.gz -C "$workdir" &&
-cd "$workdir/router-staging-0.3.1" &&
+tar -xzf router-staging-0.4.0.tar.gz -C "$workdir" &&
+cd "$workdir/router-staging-0.4.0" &&
 /usr/bin/python3 -c 'import sys; print("Python " + sys.version.split()[0]); sys.exit(0 if sys.version_info >= (3, 9) else "router-staging requires Python 3.9 or later")' &&
 ./router-staging --version
 ```
