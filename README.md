@@ -19,10 +19,10 @@ The script manages the `salt-minion` and `128T` services itself. Dry run reports
 
 On a connected workstation, download the release archive and its SHA-256 checksum:
 
-- [Latest Release](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz)
-- [Latest Release SHA-256 checksum](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz.sha256)
+- [Latest Release](https://github.com/128technology/router-staging/releases/download/v0.5.2/router-staging-0.5.2.tar.gz)
+- [Latest Release SHA-256 checksum](https://github.com/128technology/router-staging/releases/download/v0.5.2/router-staging-0.5.2.tar.gz.sha256)
 
-Use the browser's **Download** or **Save** option. Do not open the archive, extract it, or re-compress it. Keep the downloaded file named `router-staging-0.4.0.tar.gz`. This matters on macOS, where a browser or archive utility may automatically expand a downloaded archive, and on Windows, where an archive utility may offer to extract it. If the original `.tar.gz` is no longer present, download it again from the release; re-compressing an extracted copy changes its checksum.
+Use the browser's **Download** or **Save** option. Do not open the archive, extract it, or re-compress it. Keep the downloaded file named `router-staging-0.5.2.tar.gz`. This matters on macOS, where a browser or archive utility may automatically expand a downloaded archive, and on Windows, where an archive utility may offer to extract it. If the original `.tar.gz` is no longer present, download it again from the release; re-compressing an extracted copy changes its checksum.
 
 For another version, download the archive and checksum from the same release's **Assets** list on the [GitHub Releases page](https://github.com/128technology/router-staging/releases). Do not use the automatically generated **Source code** archive. Keep the version number and filenames consistent in the commands below.
 
@@ -33,9 +33,9 @@ Workstation checksum and GPG verification are optional. The router checks the ch
 Using approved media, copy the original archive and its checksum into the same directory on the router. Do not copy an automatically extracted or re-compressed archive. Then, from that directory, paste these commands on the router:
 
 ```sh
-sha256sum -c router-staging-0.4.0.tar.gz.sha256
-tar -xzf router-staging-0.4.0.tar.gz
-cd router-staging-0.4.0
+sha256sum -c router-staging-0.5.2.tar.gz.sha256
+tar -xzf router-staging-0.5.2.tar.gz
+cd router-staging-0.5.2
 ./router-staging --version
 ```
 

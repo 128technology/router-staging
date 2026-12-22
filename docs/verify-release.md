@@ -4,8 +4,8 @@ Workstation verification is optional. The router checks the SHA-256 checksum aga
 
 Download the archive and checksum from the same GitHub release:
 
-- [Latest Release](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz)
-- [Latest Release SHA-256 checksum](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz.sha256)
+- [Latest Release](https://github.com/128technology/router-staging/releases/download/v0.5.2/router-staging-0.5.2.tar.gz)
+- [Latest Release SHA-256 checksum](https://github.com/128technology/router-staging/releases/download/v0.5.2/router-staging-0.5.2.tar.gz.sha256)
 
 Use the browser's **Download** or **Save** option. Do not open, extract, or re-compress the archive before checking it. If the original `.tar.gz` is no longer present, download it again; re-compressing an extracted copy changes its checksum.
 
@@ -20,20 +20,20 @@ Run the command for your workstation from the directory containing both download
 Linux:
 
 ```sh
-sha256sum -c router-staging-0.4.0.tar.gz.sha256
+sha256sum -c router-staging-0.5.2.tar.gz.sha256
 ```
 
 macOS:
 
 ```sh
-shasum -a 256 -c router-staging-0.4.0.tar.gz.sha256
+shasum -a 256 -c router-staging-0.5.2.tar.gz.sha256
 ```
 
 Windows PowerShell:
 
 ```powershell
-$expected = ((Get-Content -Raw .\router-staging-0.4.0.tar.gz.sha256).Trim() -split '\s+')[0]
-$actual = (Get-FileHash .\router-staging-0.4.0.tar.gz -Algorithm SHA256).Hash
+$expected = ((Get-Content -Raw .\router-staging-0.5.2.tar.gz.sha256).Trim() -split '\s+')[0]
+$actual = (Get-FileHash .\router-staging-0.5.2.tar.gz -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw "SHA-256 mismatch; stop and download both files again." }
 "SHA-256 verified"
 ```
@@ -46,8 +46,8 @@ GPG verification confirms that the archive was signed by the holder of the relea
 
 Download these additional assets from the same release:
 
-- [Detached signature](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-0.4.0.tar.gz.asc)
-- [Public signing key](https://github.com/128technology/router-staging/releases/download/v0.4.0/router-staging-signing-key.asc)
+- [Detached signature](https://github.com/128technology/router-staging/releases/download/v0.5.2/router-staging-0.5.2.tar.gz.asc)
+- [Public signing key](https://github.com/128technology/router-staging/releases/download/v0.5.2/router-staging-signing-key.asc)
 
 From the directory containing the downloaded files, inspect the key:
 
@@ -62,7 +62,7 @@ If the fingerprint matches, verify the signature:
 ```sh
 gpg --dearmor --output router-staging-release.gpg router-staging-signing-key.asc &&
   gpgv --keyring "$PWD/router-staging-release.gpg" \
-    router-staging-0.4.0.tar.gz.asc router-staging-0.4.0.tar.gz
+    router-staging-0.5.2.tar.gz.asc router-staging-0.5.2.tar.gz
 ```
 
 Stop if the fingerprint differs or signature verification fails. If your site's policy requires GPG verification and you do not have an approved GPG tool, ask your support contact to verify the signature on an approved workstation before transferring the archive.
