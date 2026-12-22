@@ -114,7 +114,7 @@ Without `--profile`, the script reads every `*.json` file in the `profiles` dire
 | [`8gb`](profiles/8gb.json) | 6144–10239 |
 | [`16gb`](profiles/16gb.json) | 10240–20479 |
 
-Both profiles set `init.juteMaxBufferSize`, `sysLimitsOverride` table sizes, and `secureCommunication` keepalives.
+Both profiles set `init.juteMaxBufferSize` and `secureCommunication` keepalives. The 8 GB profile also sets `sysLimitsOverride` table sizes; the 16 GB profile leaves any existing system limit overrides unchanged and does not add them.
 
 The script stops without changes if no profile matches, if more than one matches, or if any built-in profile is invalid. Built-in profiles do not pin an exact RPM build, but the script still rejects unsupported SSR releases.
 

@@ -69,6 +69,25 @@ class CliInformationTest(unittest.TestCase):
         )
 
 
+class ProfileLimitsTest(unittest.TestCase):
+    def test_16gb_profile_leaves_system_limits_unchanged(self):
+        facts = {"rpm_build": "7.0.7-example.el9.x86_64", "memory_mib": 15800}
+        profile, _, selected = staging.select_profile(None, facts, staging.QUIET)
+        self.assertEqual(selected, "built-in 16gb")
+        for existing in (None, {"fibTableSize": 47721, "sessionCacheSize": 2048}):
+            with self.subTest(existing=existing):
+                source = {} if existing is None else {"sysLimitsOverride": existing}
+                updated, changes = staging.plan_edit(json.dumps(source).encode(),
+                                                     profile["overrides"])
+                result = json.loads(updated)
+                if existing is None:
+                    self.assertNotIn("sysLimitsOverride", result)
+                else:
+                    self.assertEqual(result["sysLimitsOverride"], existing)
+                self.assertFalse(any(change["setting"].startswith("sysLimitsOverride.")
+                                     for change in changes))
+
+
 class InventoryTest(unittest.TestCase):
     def test_vm_without_board_name_reports_null_and_matches_only_that_value(self):
         with tempfile.TemporaryDirectory() as directory:
